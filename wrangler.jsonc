@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cf-sentinel",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  // Disabled by default to avoid Cloudflare Observability GB-based ingestion costs
+  "observability": {
+    "enabled": false
+  },
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  "vars": {
+    "ZONE_REQ_THRESHOLD": "1000",
+    "ZONE_5XX_THRESHOLD": "50",
+    "ZONE_WAF_THRESHOLD": "50",
+    "WORKER_REQ_THRESHOLD": "2000",
+    "WORKER_ERROR_THRESHOLD": "20",
+    "WORKER_DAILY_QUOTA_WARN": "80000",
+    "ALERT_COOLDOWN_SECONDS": "900",
+    "IGNORE_WORKER_NAMES": "cf-sentinel"
+  }
+  // KV binding (SENTINEL_KV) is injected at deploy time via GitHub Actions
+  // (see .github/workflows/deploy.yml) or added locally in wrangler.local.jsonc
+  // so no real namespace ID is committed to this public repository.
+}

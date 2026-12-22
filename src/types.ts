@@ -1,0 +1,120 @@
+export interface Env {
+  CLOUDFLARE_ACCOUNT_ID: string;
+  CLOUDFLARE_API_TOKEN: string;
+  TELEGRAM_BOT_TOKEN: string;
+  TELEGRAM_CHAT_ID: string;
+  ALLOWED_TELEGRAM_USER_IDS: string;
+  TELEGRAM_WEBHOOK_SECRET: string;
+  CF_WEBHOOK_SECRET: string;
+  SENTINEL_KV?: KVNamespace;
+  ZONE_REQ_THRESHOLD?: string;
+  ZONE_5XX_THRESHOLD?: string;
+  ZONE_WAF_THRESHOLD?: string;
+  WORKER_REQ_THRESHOLD?: string;
+  WORKER_ERROR_THRESHOLD?: string;
+  WORKER_DAILY_QUOTA_WARN?: string;
+  ALERT_COOLDOWN_SECONDS?: string;
+  IGNORE_WORKER_NAMES?: string;
+}
+
+export interface SentinelConfig {
+  zoneReqThreshold: number;
+  zone5xxThreshold: number;
+  zoneWafThreshold: number;
+  workerReqThreshold: number;
+  workerErrorThreshold: number;
+  workerDailyQuotaWarn: number;
+  alertCooldownSeconds: number;
+  ignoreWorkerNames: Set<string>;
+}
+
+export interface ZoneInfo {
+  id: string;
+  name: string;
+  status: string;
+  planName: string;
+}
+
+export interface TopAttackerIp {
+  ip: string;
+  count: number;
+  country: string;
+  sampleAction: string;
+  samplePath: string;
+}
+
+export interface ZoneWindowMetrics {
+  requests: number;
+  status4xx: number;
+  status5xx: number;
+  wafEvents: number;
+  topIps: TopAttackerIp[];
+}
+
+export interface WorkerWindowMetrics {
+  scriptName: string;
+  requests: number;
+  errors: number;
+  subrequests: number;
+}
+
+export type PendingAction =
+  | { type: "under_attack_on"; zoneId: string; zoneName: string }
+  | { type: "under_attack_off"; zoneId: string; zoneName: string }
+  | { type: "block_ip"; zoneId: string; zoneName: string; ip: string }
+  | { type: "unblock_ip"; zoneId: string; zoneName: string; ip: string; ruleId: string }
+  | { type: "refresh_top"; zoneId: string; zoneName: string };
+
+export interface PatrolSummary {
+  zonesScanned: number;
+  workersScanned: number;
+  dailyWorkerRequests: number;
+  alertsTriggered: number;
+  alertsSuppressed: number;
+  errors: string[];
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export function parseConfig(env: Env): SentinelConfig {
+  const ignoreSet = new Set(
+    (env.IGNORE_WORKER_NAMES ?? "cf-sentinel")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+
+  return {
+    zoneReqThreshold: parsePositiveInt(env.ZONE_REQ_THRESHOLD, 1000),
+    zone5xxThreshold: parsePositiveInt(env.ZONE_5XX_THRESHOLD, 50),
+    zoneWafThreshold: parsePositiveInt(env.ZONE_WAF_THRESHOLD, 50),
+    workerReqThreshold: parsePositiveInt(env.WORKER_REQ_THRESHOLD, 2000),
+    workerErrorThreshold: parsePositiveInt(env.WORKER_ERROR_THRESHOLD, 20),
+    workerDailyQuotaWarn: parsePositiveInt(env.WORKER_DAILY_QUOTA_WARN, 80000),
+    alertCooldownSeconds: parsePositiveInt(env.ALERT_COOLDOWN_SECONDS, 900),
+    ignoreWorkerNames: ignoreSet,
+  };
+}
+
+/**
+ * Constant-time string comparison using SHA-256 digests to avoid leaking
+ * either secret content or secret length via timing side channels.
+ */
+export async function timingSafeEqual(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  const bytesA = new Uint8Array(hashA);
+  const bytesB = new Uint8Array(hashB);
+  let diff = 0;
+  for (let i = 0; i < bytesA.length; i++) {
+    diff |= (bytesA[i] ?? 0) ^ (bytesB[i] ?? 0);
+  }
+  return diff === 0;
+}

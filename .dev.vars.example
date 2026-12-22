@@ -1,0 +1,8 @@
+# Local development secrets (copy to .dev.vars — never commit real values)
+CLOUDFLARE_ACCOUNT_ID=your_cloudflare_account_id
+CLOUDFLARE_API_TOKEN=your_scoped_cloudflare_api_token
+TELEGRAM_BOT_TOKEN=123456789:your_telegram_bot_token
+TELEGRAM_CHAT_ID=your_telegram_chat_id
+ALLOWED_TELEGRAM_USER_IDS=your_telegram_numeric_user_id
+TELEGRAM_WEBHOOK_SECRET=generate_a_long_random_secret_here
+CF_WEBHOOK_SECRET=generate_another_long_random_secret_here
