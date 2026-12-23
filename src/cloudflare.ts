@@ -53,7 +53,7 @@ export class CloudflareClient {
   constructor(
     private readonly accountId: string,
     private readonly apiToken: string,
-    private readonly fetcher: typeof fetch = fetch,
+    private readonly fetcher: typeof fetch = fetch.bind(globalThis),
   ) {}
 
   private async rest<T>(path: string, init: RequestInit = {}): Promise<T> {

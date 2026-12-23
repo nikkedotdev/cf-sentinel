@@ -54,7 +54,7 @@ export function isAllowedUser(env: Env, userId: number | undefined): boolean {
 export class TelegramClient {
   constructor(
     private readonly botToken: string,
-    private readonly fetcher: typeof fetch = fetch,
+    private readonly fetcher: typeof fetch = fetch.bind(globalThis),
   ) {}
 
   private async call(method: string, payload: Record<string, unknown>): Promise<void> {
