@@ -153,3 +153,19 @@ pnpm run dev     # start local Wrangler dev server
 
 > [!NOTE]
 > All unit tests in `test/sentinel.test.ts` run offline against in-memory mocks for Cloudflare API, Telegram API, and KV — no live credentials are required.
+
+### Scheduled patrol heartbeat
+
+Only scheduled runs update the heartbeat. A manual `/check` cannot hide a stopped cron.
+`/status` shows the last successful completion (UTC) and up to 288 five-minute slots.
+The denominator grows from the first recorded slot. An in-progress slot is excluded.
+A returned patrol error or thrown exception counts as failed. No record counts as missing,
+including if KV writes fail. A detected incident is not itself a patrol failure.
+KV visibility may lag. These counters measure completion, not punctuality or guaranteed message delivery.
+
+For an external HTTP monitor, use `GET /health/cron` at five-minute intervals.
+It returns 200 only for a successful scheduled completion less than 15 minutes old,
+otherwise 503 (including startup or unavailable KV). The response contains no account data.
+`/health` remains a separate liveness probe. No external subscription is created.
+The default schedule uses 288 slot writes (26-hour expiry), up to 288 last-success writes
+daily and a one-time start marker. Each status report lists the slot prefix once.

@@ -1,4 +1,5 @@
 import type { CloudflareClient } from "./cloudflare.ts";
+import { heartbeatStatus } from "./heartbeat.ts";
 import { type InlineKeyboardButton, type TelegramClient, escapeHtml } from "./telegram.ts";
 import {
   type Env,
@@ -386,12 +387,16 @@ export async function sendStatusReport(
     Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0),
   ).toISOString();
 
+  const heartbeat = await heartbeatStatus(env, nowMs);
   const [zones, scriptNames, hourWorkers, dailyWorkers] = await Promise.all([
     cf.listActiveZones(),
     cf.listWorkerScripts().catch(() => [] as string[]),
     cf.queryWorkerMetrics(oneHourAgo, nowIso),
     cf.queryWorkerMetrics(utcDayStart, nowIso),
-  ]);
+  ]).catch(async (error) => {
+    await tg.sendMessage(chatId, heartbeat);
+    throw error;
+  });
 
   const zoneLines: string[] = [];
   const keyboard: InlineKeyboardButton[][] = [];
@@ -456,6 +461,7 @@ export async function sendStatusReport(
 
   const lines = [
     "📡 <b>CF-Sentinel Account Status</b>",
+    heartbeat,
     "",
     `<b>Domains (${zones.length}):</b>`,
     ...(zoneLines.length > 0 ? zoneLines : ["<i>No active zones found</i>"]),
