@@ -156,16 +156,17 @@ pnpm run dev     # start local Wrangler dev server
 
 ### Scheduled patrol heartbeat
 
-Only scheduled runs update the heartbeat. A manual `/check` cannot hide a stopped cron.
-`/status` shows the last successful completion (UTC) and up to 288 five-minute slots.
-The denominator grows from the first recorded slot. An in-progress slot is excluded.
-A returned patrol error or thrown exception counts as failed. No record counts as missing,
-including if KV writes fail. A detected incident is not itself a patrol failure.
-KV visibility may lag. These counters measure completion, not punctuality or guaranteed message delivery.
+Patrols and alerts still run every five minutes. Only the runs scheduled at :00, :15,
+:30 and :45 UTC update the heartbeat. Manual checks and the two intervening patrols
+do not affect the statistics. Their failures may not appear in the samples.
 
-For an external HTTP monitor, use `GET /health/cron` at five-minute intervals.
-It returns 200 only for a successful scheduled completion less than 15 minutes old,
-otherwise 503 (including startup or unavailable KV). The response contains no account data.
-`/health` remains a separate liveness probe. No external subscription is created.
-The default schedule uses 288 slot writes (26-hour expiry), up to 288 last-success writes
-daily and a one-time start marker. Each status report lists the slot prefix once.
+Each quarter-hour sample updates one rolling KV snapshot (96 writes per normal day).
+`/status` reports the last successful sample in UTC and up to 96 samples over 24 hours.
+A reported patrol error or exception counts as failed. An absent sample counts as
+missing after five minutes. An incident detected by a working patrol is not a failure.
+The window starts with the first new sample. Old five-minute counts are not mixed in.
+
+`/health/cron` returns 200 for a successful sample less than 20 minutes old
+(15 minutes plus five minutes for execution and KV propagation), otherwise 503.
+During migration it can use the previous last-success timestamp. KV is eventually
+consistent, so concurrent retries can race. No external monitoring is required.
