@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { CloudflareClient, detectIpTarget } from "../src/cloudflare.ts";
 import { handleCloudflareWebhook, handleTelegramWebhook } from "../src/handlers.ts";
-import { checkCooldown, runPatrol, storePendingAction } from "../src/monitor.ts";
+import { assessZoneAnomaly, checkCooldown, runPatrol, storePendingAction } from "../src/monitor.ts";
 import { TelegramClient, escapeHtml, isAllowedUser } from "../src/telegram.ts";
-import { type Env, timingSafeEqual } from "../src/types.ts";
+import {
+  type Env,
+  extractAccessHostPattern,
+  matchesHostPattern,
+  parseConfig,
+  timingSafeEqual,
+} from "../src/types.ts";
 
 class MemoryKV {
   store = new Map<string, string>();
@@ -156,6 +162,13 @@ describe("Patrol anomaly detection, cooldown & escalation", () => {
       if (u.includes("/settings/security_level")) {
         return Response.json({ success: true, result: { value: "medium" } });
       }
+      if (u.includes("/access/apps")) {
+        return Response.json({
+          success: true,
+          result: [],
+          result_info: { page: 1, total_pages: 1 },
+        });
+      }
       if (u.includes("/graphql")) {
         const payload = JSON.parse(String(init?.body)) as { query: string };
         if (payload.query.includes("ZoneSecurityWindow")) {
@@ -186,6 +199,46 @@ describe("Patrol anomaly detection, cooldown & escalation", () => {
                         clientCountryName: "CN",
                         clientRequestPath: "/api/admin",
                         action: "managed_challenge",
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        if (payload.query.includes("ZoneAnomalyBreakdown")) {
+          return Response.json({
+            data: {
+              viewer: {
+                zones: [
+                  {
+                    byHostStatus: [
+                      {
+                        count: zoneRequests,
+                        dimensions: {
+                          clientRequestHTTPHost: "app.example.uk",
+                          edgeResponseStatus: 200,
+                        },
+                      },
+                      {
+                        count: 5,
+                        dimensions: {
+                          clientRequestHTTPHost: "app.example.uk",
+                          edgeResponseStatus: 500,
+                        },
+                      },
+                    ],
+                    byCountry: [{ count: zoneRequests, dimensions: { clientCountryName: "RU" } }],
+                    byPath: [{ count: zoneRequests, dimensions: { clientRequestPath: "/api/v1" } }],
+                    byMinute: [
+                      {
+                        count: Math.floor(zoneRequests / 2),
+                        dimensions: { datetimeMinute: "2026-12-22T11:58:00Z" },
+                      },
+                      {
+                        count: Math.ceil(zoneRequests / 2),
+                        dimensions: { datetimeMinute: "2026-12-22T11:59:00Z" },
                       },
                     ],
                   },
@@ -414,5 +467,766 @@ describe("Telegram two-step active defense (Under Attack & IP Block)", () => {
       mode: "block",
       configuration: { target: "ip6", value: "2001:db8::42" },
     });
+  });
+});
+
+describe("Access host pattern matching & Cloudflare Access lookup", () => {
+  it("normalizes host-wide Access entries and ignores path-scoped apps", () => {
+    expect(extractAccessHostPattern("beszel.example.uk")).toBe("beszel.example.uk");
+    expect(extractAccessHostPattern("https://Beszel.Example.uk:443/*")).toBe("beszel.example.uk");
+    expect(extractAccessHostPattern("*.internal.example.uk")).toBe("*.internal.example.uk");
+    expect(extractAccessHostPattern("example.uk/admin")).toBeNull();
+    expect(extractAccessHostPattern("example.uk/admin/*")).toBeNull();
+    expect(extractAccessHostPattern("not a host")).toBeNull();
+
+    expect(matchesHostPattern("beszel.example.uk", "beszel.example.uk")).toBe(true);
+    expect(matchesHostPattern("beszel.example.uk", "*.example.uk")).toBe(true);
+    expect(matchesHostPattern("example.uk", "*.example.uk")).toBe(false);
+  });
+
+  it("extracts self_hosted Access apps and reports 403 unauthorized without throwing", async () => {
+    const cfOk = new CloudflareClient("acc_test_123", "cf_tok_test", (async () =>
+      Response.json({
+        success: true,
+        result: [
+          {
+            type: "self_hosted",
+            domain: "beszel.example.uk",
+            self_hosted_domains: ["status.example.uk"],
+            destinations: [
+              { type: "public", uri: "https://grafana.example.uk/*" },
+              { type: "public", uri: "example.uk/admin" },
+            ],
+          },
+          {
+            type: "bookmark",
+            domain: "bookmark.example.uk",
+          },
+        ],
+        result_info: { page: 1, total_pages: 1 },
+      })) as typeof fetch);
+
+    const okRes = await cfOk.listAccessAppHostnames();
+    expect(okRes.status).toBe("ok");
+    expect(okRes.hostPatterns.has("beszel.example.uk")).toBe(true);
+    expect(okRes.hostPatterns.has("status.example.uk")).toBe(true);
+    expect(okRes.hostPatterns.has("grafana.example.uk")).toBe(true);
+    expect(okRes.hostPatterns.has("example.uk")).toBe(false);
+    expect(okRes.hostPatterns.has("bookmark.example.uk")).toBe(false);
+
+    const cfForbidden = new CloudflareClient(
+      "acc_test_123",
+      "cf_tok_test",
+      (async () =>
+        new Response(
+          JSON.stringify({
+            success: false,
+            errors: [{ code: 10000, message: "Authentication error" }],
+          }),
+          { status: 403 },
+        )) as typeof fetch,
+    );
+
+    const authRes = await cfForbidden.listAccessAppHostnames();
+    expect(authRes.status).toBe("unauthorized");
+    expect(authRes.hostPatterns.size).toBe(0);
+  });
+});
+
+describe("Synthetic regressions: incident-style Access scan vs true origin attack", () => {
+  function makeDispersedPaths(count: number): Array<{
+    count: number;
+    dimensions: { clientRequestPath: string };
+  }> {
+    const samples = ["/.env", "/wp-login.php", "/admin", "/.git/config", "/robots.txt"];
+    return Array.from({ length: count }, (_, idx) => ({
+      count: idx < 5 ? 4 - Math.floor(idx / 2) : 1,
+      dimensions: { clientRequestPath: samples[idx] ?? `/probe-${idx}` },
+    }));
+  }
+
+  it("(a1) incident pattern (1095 req, beszel, 301/302, HK, Access API) recommends Observe and hides Under Attack button", async () => {
+    const kv = new MemoryKV();
+    const env = makeEnv(kv, { ZONE_REQ_THRESHOLD: "1000", ZONE_5XX_THRESHOLD: "50" });
+    const tgCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+
+    const cfFetch: typeof fetch = (async (url, init) => {
+      const u = String(url);
+      if (u.includes("/zones?")) {
+        return Response.json({
+          success: true,
+          result: [
+            {
+              id: "zone_ex",
+              name: "example.uk",
+              status: "active",
+              plan: { name: "Free" },
+            },
+          ],
+          result_info: { page: 1, total_pages: 1 },
+        });
+      }
+      if (u.includes("/settings/security_level")) {
+        return Response.json({ success: true, result: { value: "medium" } });
+      }
+      if (u.includes("/access/apps")) {
+        return Response.json({
+          success: true,
+          result: [{ type: "self_hosted", domain: "beszel.example.uk" }],
+          result_info: { page: 1, total_pages: 1 },
+        });
+      }
+      if (u.includes("/graphql")) {
+        const payload = JSON.parse(String(init?.body)) as { query: string };
+        if (payload.query.includes("ZoneSecurityWindow")) {
+          return Response.json({
+            data: {
+              viewer: {
+                zones: [
+                  {
+                    httpRequestsAdaptiveGroups: [
+                      { count: 120, dimensions: { edgeResponseStatus: 301 } },
+                      { count: 973, dimensions: { edgeResponseStatus: 302 } },
+                      { count: 2, dimensions: { edgeResponseStatus: 404 } },
+                    ],
+                    firewallEventsAdaptive: [],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        if (payload.query.includes("ZoneAnomalyBreakdown")) {
+          return Response.json({
+            data: {
+              viewer: {
+                zones: [
+                  {
+                    byHostStatus: [
+                      {
+                        count: 120,
+                        dimensions: {
+                          clientRequestHTTPHost: "beszel.example.uk",
+                          edgeResponseStatus: 301,
+                        },
+                      },
+                      {
+                        count: 973,
+                        dimensions: {
+                          clientRequestHTTPHost: "beszel.example.uk",
+                          edgeResponseStatus: 302,
+                        },
+                      },
+                      {
+                        count: 2,
+                        dimensions: {
+                          clientRequestHTTPHost: "beszel.example.uk",
+                          edgeResponseStatus: 404,
+                        },
+                      },
+                    ],
+                    byCountry: [{ count: 1095, dimensions: { clientCountryName: "HK" } }],
+                    byPath: makeDispersedPaths(200),
+                    byMinute: [
+                      { count: 420, dimensions: { datetimeMinute: "2026-12-24T15:12:00Z" } },
+                      { count: 675, dimensions: { datetimeMinute: "2026-12-24T15:13:00Z" } },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return Response.json({
+          data: { viewer: { accounts: [{ workersInvocationsAdaptive: [] }] } },
+        });
+      }
+      throw new Error(`Unexpected CF URL: ${u}`);
+    }) as typeof fetch;
+
+    const tgFetch: typeof fetch = (async (url, init) => {
+      const method = String(url).split("/").pop() ?? "";
+      tgCalls.push({ method, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    const cf = new CloudflareClient("acc_test_123", "cf_tok_test", cfFetch);
+    const tg = new TelegramClient("tg_bot_test", tgFetch);
+
+    const summary = await runPatrol(env, cf, tg, { now: new Date("2026-12-24T15:16:00Z") });
+    expect(summary.alertsTriggered).toBe(1);
+    expect(summary.errors).toEqual([]);
+
+    const alertText = String(tgCalls[0]?.body.text);
+    expect(alertText).toContain("Domain Anomaly [Observe]: example.uk");
+    expect(alertText).toContain("beszel.example.uk");
+    expect(alertText).toContain("🔒 Access (API)");
+    expect(alertText).toContain("301: <b>120</b>");
+    expect(alertText).toContain("302: <b>973</b>");
+    expect(alertText).toContain("4xx: <b>2</b>");
+    expect(alertText).toContain("5xx: <b>0</b>");
+    expect(alertText).toContain("HK: <b>1,095</b> (100%)");
+    expect(alertText).toContain("200+ unique · dispersed scan");
+    expect(alertText).toContain("subsided");
+    expect(alertText).toContain("Observe only — do NOT enable Under Attack Mode");
+
+    const markup = tgCalls[0]?.body.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+    };
+    const buttonTexts = markup.inline_keyboard.flat().map((b) => b.text);
+    expect(buttonTexts).toContain("🔍 Refresh Top IPs");
+    expect(buttonTexts.some((t) => t.includes("Enable Under Attack"))).toBe(false);
+  });
+
+  it("(a2) incident pattern with 403 Access API falls back to ACCESS_PROTECTED_HOSTS config and states API limit honestly", async () => {
+    const kv = new MemoryKV();
+    const env = makeEnv(kv, {
+      ZONE_REQ_THRESHOLD: "1000",
+      ACCESS_PROTECTED_HOSTS: "beszel.example.uk",
+    });
+    const tgCalls: Array<{ body: Record<string, unknown> }> = [];
+
+    const cfFetch: typeof fetch = (async (url, init) => {
+      const u = String(url);
+      if (u.includes("/zones?")) {
+        return Response.json({
+          success: true,
+          result: [
+            {
+              id: "zone_ex",
+              name: "example.uk",
+              status: "active",
+              plan: { name: "Free" },
+            },
+          ],
+          result_info: { page: 1, total_pages: 1 },
+        });
+      }
+      if (u.includes("/settings/security_level")) {
+        return Response.json({ success: true, result: { value: "medium" } });
+      }
+      if (u.includes("/access/apps")) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            errors: [{ code: 10000, message: "Authentication error" }],
+          }),
+          { status: 403 },
+        );
+      }
+      if (u.includes("/graphql")) {
+        const payload = JSON.parse(String(init?.body)) as { query: string };
+        if (payload.query.includes("ZoneSecurityWindow")) {
+          return Response.json({
+            data: {
+              viewer: {
+                zones: [
+                  {
+                    httpRequestsAdaptiveGroups: [
+                      { count: 1093, dimensions: { edgeResponseStatus: 302 } },
+                      { count: 2, dimensions: { edgeResponseStatus: 404 } },
+                    ],
+                    firewallEventsAdaptive: [],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        if (payload.query.includes("ZoneAnomalyBreakdown")) {
+          return Response.json({
+            data: {
+              viewer: {
+                zones: [
+                  {
+                    byHostStatus: [
+                      {
+                        count: 1093,
+                        dimensions: {
+                          clientRequestHTTPHost: "beszel.example.uk",
+                          edgeResponseStatus: 302,
+                        },
+                      },
+                      {
+                        count: 2,
+                        dimensions: {
+                          clientRequestHTTPHost: "beszel.example.uk",
+                          edgeResponseStatus: 404,
+                        },
+                      },
+                    ],
+                    byCountry: [{ count: 1095, dimensions: { clientCountryName: "HK" } }],
+                    byPath: makeDispersedPaths(120),
+                    byMinute: [
+                      { count: 1095, dimensions: { datetimeMinute: "2026-12-24T15:13:00Z" } },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return Response.json({
+          data: { viewer: { accounts: [{ workersInvocationsAdaptive: [] }] } },
+        });
+      }
+      throw new Error(`Unexpected CF URL: ${u}`);
+    }) as typeof fetch;
+
+    const tgFetch: typeof fetch = (async (_url, init) => {
+      tgCalls.push({ body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    const cf = new CloudflareClient("acc_test_123", "cf_tok_test", cfFetch);
+    const tg = new TelegramClient("tg_bot_test", tgFetch);
+
+    await runPatrol(env, cf, tg, { now: new Date("2026-12-24T15:16:00Z") });
+    const alertText = String(tgCalls[0]?.body.text);
+    expect(alertText).toContain("Domain Anomaly [Observe]: example.uk");
+    expect(alertText).toContain("🔒 Access (config)");
+    expect(alertText).toContain("token lacks Account Access:Read");
+    expect(alertText).toContain("using ACCESS_PROTECTED_HOSTS config");
+  });
+
+  it("(a3) never guesses Access protection when API lacks permission and host is not in config", () => {
+    const cfg = parseConfig(makeEnv(undefined, { ZONE_REQ_THRESHOLD: "1000" }));
+    const assessment = assessZoneAnomaly({
+      metrics: {
+        requests: 1095,
+        status2xx: 0,
+        status301: 120,
+        status302: 973,
+        status3xx: 1093,
+        status4xx: 2,
+        status5xx: 0,
+        wafEvents: 0,
+        topIps: [],
+      },
+      breakdown: {
+        topHosts: [
+          {
+            host: "beszel.example.uk",
+            requests: 1095,
+            status2xx: 0,
+            status301: 120,
+            status302: 973,
+            status3xx: 1093,
+            status4xx: 2,
+            status5xx: 0,
+          },
+        ],
+        topCountries: [{ country: "HK", requests: 1095 }],
+        topPaths: [{ path: "/.env", requests: 3 }],
+        uniquePathCount: 200,
+        uniquePathsTruncated: true,
+        minuteBuckets: [{ minute: "2026-12-24T15:13:00Z", requests: 1095 }],
+      },
+      accessLookup: { status: "unauthorized", hostPatterns: new Set(), error: "HTTP 403" },
+      config: cfg,
+      escalated: false,
+      windowEndMs: Date.parse("2026-12-24T15:16:00Z"),
+    });
+
+    expect(assessment.hostAccessMap.get("beszel.example.uk")).toBe("unknown_no_permission");
+    expect(assessment.level).toBe("investigate");
+    expect(assessment.showUnderAttackButton).toBe(false);
+    expect(assessment.guidance).toContain("Access protection could not be verified");
+  });
+
+  it("(b2) sustained non-redirect traffic surge without 5xx still escalates to Under Attack", () => {
+    const cfg = parseConfig(makeEnv(undefined, { ZONE_REQ_THRESHOLD: "1000" }));
+    const assessment = assessZoneAnomaly({
+      metrics: {
+        requests: 2200,
+        status2xx: 2150,
+        status301: 0,
+        status302: 0,
+        status3xx: 0,
+        status4xx: 50,
+        status5xx: 0,
+        wafEvents: 0,
+        topIps: [],
+      },
+      breakdown: {
+        topHosts: [
+          {
+            host: "api.example.uk",
+            requests: 2200,
+            status2xx: 2150,
+            status301: 0,
+            status302: 0,
+            status3xx: 0,
+            status4xx: 50,
+            status5xx: 0,
+          },
+        ],
+        topCountries: [{ country: "US", requests: 2200 }],
+        topPaths: [{ path: "/api/heavy", requests: 2100 }],
+        uniquePathCount: 5,
+        uniquePathsTruncated: false,
+        minuteBuckets: [
+          { minute: "2026-12-24T15:13:00Z", requests: 600 },
+          { minute: "2026-12-24T15:14:00Z", requests: 750 },
+          { minute: "2026-12-24T15:15:00Z", requests: 850 },
+        ],
+      },
+      accessLookup: { status: "ok", hostPatterns: new Set(["beszel.example.uk"]) },
+      config: cfg,
+      escalated: false,
+      windowEndMs: Date.parse("2026-12-24T15:16:00Z"),
+    });
+
+    expect(assessment.level).toBe("under_attack");
+    expect(assessment.showUnderAttackButton).toBe(true);
+    expect(assessment.trend.ongoing).toBe(true);
+    expect(assessment.originImpacted).toBe(true);
+  });
+
+  it("(b) true attack pattern (sustained burst + 5xx surge) recommends Escalate and shows Under Attack button", async () => {
+    const kv = new MemoryKV();
+    const env = makeEnv(kv, {
+      ZONE_REQ_THRESHOLD: "1000",
+      ZONE_5XX_THRESHOLD: "50",
+      ZONE_WAF_THRESHOLD: "50",
+    });
+    const tgCalls: Array<{ body: Record<string, unknown> }> = [];
+
+    const cfFetch: typeof fetch = (async (url, init) => {
+      const u = String(url);
+      if (u.includes("/zones?")) {
+        return Response.json({
+          success: true,
+          result: [
+            {
+              id: "zone_ex",
+              name: "example.uk",
+              status: "active",
+              plan: { name: "Free" },
+            },
+          ],
+          result_info: { page: 1, total_pages: 1 },
+        });
+      }
+      if (u.includes("/settings/security_level")) {
+        return Response.json({ success: true, result: { value: "medium" } });
+      }
+      if (u.includes("/access/apps")) {
+        return Response.json({
+          success: true,
+          result: [{ type: "self_hosted", domain: "beszel.example.uk" }],
+          result_info: { page: 1, total_pages: 1 },
+        });
+      }
+      if (u.includes("/graphql")) {
+        const payload = JSON.parse(String(init?.body)) as { query: string };
+        if (payload.query.includes("ZoneSecurityWindow")) {
+          return Response.json({
+            data: {
+              viewer: {
+                zones: [
+                  {
+                    httpRequestsAdaptiveGroups: [
+                      { count: 2088, dimensions: { edgeResponseStatus: 200 } },
+                      { count: 12, dimensions: { edgeResponseStatus: 302 } },
+                      { count: 410, dimensions: { edgeResponseStatus: 429 } },
+                      { count: 340, dimensions: { edgeResponseStatus: 502 } },
+                    ],
+                    firewallEventsAdaptive: Array.from({ length: 60 }, (_, idx) => ({
+                      clientIP: idx < 40 ? "203.0.113.55" : "198.51.100.77",
+                      clientCountryName: idx < 40 ? "RU" : "US",
+                      clientRequestPath: "/api/search",
+                      action: "managed_challenge",
+                    })),
+                  },
+                ],
+              },
+            },
+          });
+        }
+        if (payload.query.includes("ZoneAnomalyBreakdown")) {
+          return Response.json({
+            data: {
+              viewer: {
+                zones: [
+                  {
+                    byHostStatus: [
+                      {
+                        count: 1986,
+                        dimensions: {
+                          clientRequestHTTPHost: "api.example.uk",
+                          edgeResponseStatus: 200,
+                        },
+                      },
+                      {
+                        count: 410,
+                        dimensions: {
+                          clientRequestHTTPHost: "api.example.uk",
+                          edgeResponseStatus: 429,
+                        },
+                      },
+                      {
+                        count: 340,
+                        dimensions: {
+                          clientRequestHTTPHost: "api.example.uk",
+                          edgeResponseStatus: 502,
+                        },
+                      },
+                      {
+                        count: 114,
+                        dimensions: {
+                          clientRequestHTTPHost: "example.uk",
+                          edgeResponseStatus: 200,
+                        },
+                      },
+                    ],
+                    byCountry: [
+                      { count: 1620, dimensions: { clientCountryName: "RU" } },
+                      { count: 780, dimensions: { clientCountryName: "US" } },
+                      { count: 450, dimensions: { clientCountryName: "CN" } },
+                    ],
+                    byPath: [
+                      { count: 2100, dimensions: { clientRequestPath: "/api/search" } },
+                      { count: 610, dimensions: { clientRequestPath: "/api/login" } },
+                      { count: 140, dimensions: { clientRequestPath: "/" } },
+                    ],
+                    byMinute: [
+                      { count: 410, dimensions: { datetimeMinute: "2026-12-24T15:12:00Z" } },
+                      { count: 620, dimensions: { datetimeMinute: "2026-12-24T15:13:00Z" } },
+                      { count: 840, dimensions: { datetimeMinute: "2026-12-24T15:14:00Z" } },
+                      { count: 980, dimensions: { datetimeMinute: "2026-12-24T15:15:00Z" } },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return Response.json({
+          data: { viewer: { accounts: [{ workersInvocationsAdaptive: [] }] } },
+        });
+      }
+      throw new Error(`Unexpected CF URL: ${u}`);
+    }) as typeof fetch;
+
+    const tgFetch: typeof fetch = (async (_url, init) => {
+      tgCalls.push({ body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    const cf = new CloudflareClient("acc_test_123", "cf_tok_test", cfFetch);
+    const tg = new TelegramClient("tg_bot_test", tgFetch);
+
+    const summary = await runPatrol(env, cf, tg, { now: new Date("2026-12-24T15:16:00Z") });
+    expect(summary.alertsTriggered).toBe(1);
+
+    const alertText = String(tgCalls[0]?.body.text);
+    expect(alertText).toContain("Domain Anomaly [Escalate]: example.uk");
+    expect(alertText).toContain("api.example.uk");
+    expect(alertText).toContain("🔓 No Access");
+    expect(alertText).toContain("5xx: <b>340</b>");
+    expect(alertText).toContain("ongoing");
+    expect(alertText).toContain("Consider enabling Under Attack Mode");
+
+    const markup = tgCalls[0]?.body.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+    };
+    const buttonTexts = markup.inline_keyboard.flat().map((b) => b.text);
+    expect(buttonTexts).toContain("🛡️ Enable Under Attack");
+    expect(buttonTexts).toContain("🔍 Refresh Top IPs");
+    expect(buttonTexts.some((t) => t.includes("🚫 Block 203.0.113.55"))).toBe(true);
+  });
+
+  it("falls back to basic host+country breakdown when path/minute GraphQL query fails", async () => {
+    const cf = new CloudflareClient("acc_test_123", "cf_tok_test", (async (_url, init) => {
+      const payload = JSON.parse(String(init?.body)) as { query: string };
+      if (payload.query.includes("ZoneAnomalyBreakdown(")) {
+        return Response.json({ errors: [{ message: "Field clientRequestPath unavailable" }] });
+      }
+      return Response.json({
+        data: {
+          viewer: {
+            zones: [
+              {
+                byHostStatus: [
+                  {
+                    count: 500,
+                    dimensions: {
+                      clientRequestHTTPHost: "app.example.uk",
+                      edgeResponseStatus: 200,
+                    },
+                  },
+                ],
+                byCountry: [{ count: 500, dimensions: { clientCountryName: "GB" } }],
+              },
+            ],
+          },
+        },
+      });
+    }) as typeof fetch);
+
+    const res = await cf.queryZoneBreakdown(
+      "zone_1",
+      "2026-12-24T15:11:00Z",
+      "2026-12-24T15:16:00Z",
+    );
+    expect(res.partial).toBe(true);
+    expect(res.topHosts[0]?.host).toBe("app.example.uk");
+    expect(res.topCountries[0]?.country).toBe("GB");
+    expect(res.uniquePathCount).toBeNull();
+  });
+});
+
+describe("Telegram commands /status, /check, /top remain functional", () => {
+  it("handles /status, /check, and /top <domain> end-to-end", async () => {
+    const kv = new MemoryKV();
+    const env = makeEnv(kv);
+    const tgSent: Array<Record<string, unknown>> = [];
+
+    const cfFetch: typeof fetch = (async (url, init) => {
+      const u = String(url);
+      if (u.includes("/zones?")) {
+        return Response.json({
+          success: true,
+          result: [
+            {
+              id: "zone_ex",
+              name: "example.uk",
+              status: "active",
+              plan: { name: "Free" },
+            },
+          ],
+          result_info: { page: 1, total_pages: 1 },
+        });
+      }
+      if (u.includes("/workers/scripts")) {
+        return Response.json({ success: true, result: [{ id: "cf-sentinel" }, { id: "my-api" }] });
+      }
+      if (u.includes("/settings/security_level")) {
+        return Response.json({ success: true, result: { value: "medium" } });
+      }
+      if (u.includes("/access/apps")) {
+        return Response.json({
+          success: true,
+          result: [{ type: "self_hosted", domain: "beszel.example.uk" }],
+          result_info: { page: 1, total_pages: 1 },
+        });
+      }
+      if (u.includes("/graphql")) {
+        const payload = JSON.parse(String(init?.body)) as { query: string };
+        if (payload.query.includes("ZoneSecurityWindow")) {
+          return Response.json({
+            data: {
+              viewer: {
+                zones: [
+                  {
+                    httpRequestsAdaptiveGroups: [
+                      { count: 42, dimensions: { edgeResponseStatus: 200 } },
+                      { count: 10, dimensions: { edgeResponseStatus: 302 } },
+                    ],
+                    firewallEventsAdaptive: [],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        if (payload.query.includes("ZoneAnomalyBreakdown")) {
+          return Response.json({
+            data: {
+              viewer: {
+                zones: [
+                  {
+                    byHostStatus: [
+                      {
+                        count: 42,
+                        dimensions: {
+                          clientRequestHTTPHost: "example.uk",
+                          edgeResponseStatus: 200,
+                        },
+                      },
+                      {
+                        count: 10,
+                        dimensions: {
+                          clientRequestHTTPHost: "beszel.example.uk",
+                          edgeResponseStatus: 302,
+                        },
+                      },
+                    ],
+                    byCountry: [{ count: 52, dimensions: { clientCountryName: "GB" } }],
+                    byPath: [{ count: 42, dimensions: { clientRequestPath: "/" } }],
+                    byMinute: [
+                      { count: 52, dimensions: { datetimeMinute: "2026-12-24T15:15:00Z" } },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return Response.json({
+          data: {
+            viewer: {
+              accounts: [
+                {
+                  workersInvocationsAdaptive: [
+                    {
+                      dimensions: { scriptName: "my-api" },
+                      sum: { requests: 120, errors: 0, subrequests: 5 },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected CF URL: ${u}`);
+    }) as typeof fetch;
+
+    const tgFetch: typeof fetch = (async (_url, init) => {
+      tgSent.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    const cf = new CloudflareClient("acc_test_123", "cf_tok_test", cfFetch);
+    const tg = new TelegramClient("tg_bot_test", tgFetch);
+
+    async function sendCmd(updateId: number, text: string): Promise<void> {
+      const c = makeCtx();
+      const res = await handleTelegramWebhook(
+        new Request("https://sentinel.test/webhook/telegram", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": "tg_secret_xyz" },
+          body: JSON.stringify({
+            update_id: updateId,
+            message: {
+              message_id: updateId,
+              from: { id: 111222 },
+              chat: { id: 999001 },
+              text,
+            },
+          }),
+        }),
+        env,
+        cf,
+        tg,
+        c.ctx,
+      );
+      expect(res.status).toBe(200);
+      await c.flush();
+    }
+
+    await sendCmd(10, "/status");
+    expect(String(tgSent[0]?.text)).toContain("CF-Sentinel Account Status");
+    expect(String(tgSent[0]?.text)).toContain("example.uk");
+
+    await sendCmd(11, "/check");
+    expect(String(tgSent[1]?.text)).toContain("Patrol Clear");
+
+    await sendCmd(12, "/top example.uk");
+    expect(String(tgSent[2]?.text)).toContain("Zone Traffic & Top IPs (Last 1h): example.uk");
+    expect(String(tgSent[2]?.text)).toContain("beszel.example.uk");
+    expect(String(tgSent[2]?.text)).toContain("🔒 Access (API)");
   });
 });

@@ -1,7 +1,32 @@
-import type { TopAttackerIp, WorkerWindowMetrics, ZoneInfo, ZoneWindowMetrics } from "./types.ts";
+import {
+  type AccessAppsLookupResult,
+  type CountryBreakdown,
+  type HostBreakdown,
+  type MinuteBucket,
+  type PathBreakdown,
+  type TopAttackerIp,
+  type WorkerWindowMetrics,
+  type ZoneInfo,
+  type ZoneTrafficBreakdown,
+  type ZoneWindowMetrics,
+  extractAccessHostPattern,
+} from "./types.ts";
 
 const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 const CF_GRAPHQL_URL = "https://api.cloudflare.com/client/v4/graphql";
+const PATH_QUERY_LIMIT = 200;
+const NON_HTTP_ACCESS_APP_TYPES = new Set([
+  "bookmark",
+  "saas",
+  "app_launcher",
+  "dash_sso",
+  "warp",
+  "infrastructure",
+  "rdp",
+  "ssh",
+  "vnc",
+  "biso",
+]);
 
 interface CfApiEnvelope<T> {
   success: boolean;
@@ -255,6 +280,10 @@ export class CloudflareClient {
 
     const zoneData = data.viewer.zones[0];
     let requests = 0;
+    let status2xx = 0;
+    let status301 = 0;
+    let status302 = 0;
+    let status3xx = 0;
     let status4xx = 0;
     let status5xx = 0;
 
@@ -262,6 +291,10 @@ export class CloudflareClient {
       const count = row.count ?? 0;
       const status = row.dimensions?.edgeResponseStatus ?? 0;
       requests += count;
+      if (status >= 200 && status < 300) status2xx += count;
+      if (status === 301) status301 += count;
+      if (status === 302) status302 += count;
+      if (status >= 300 && status < 400) status3xx += count;
       if (status >= 400 && status < 500) status4xx += count;
       if (status >= 500 && status < 600) status5xx += count;
     }
@@ -290,11 +323,321 @@ export class CloudflareClient {
 
     return {
       requests,
+      status2xx,
+      status301,
+      status302,
+      status3xx,
       status4xx,
       status5xx,
       wafEvents: fwEvents.length,
       topIps,
     };
+  }
+
+  /**
+   * Fetches rich anomaly context (top hosts + per-host statuses, top countries,
+   * top/unique paths, and per-minute trend) only when an alert triggers or /top is invoked.
+   * Falls back to host + country breakdown if path/minute dimensions are restricted.
+   */
+  async queryZoneBreakdown(
+    zoneId: string,
+    sinceIso: string,
+    untilIso: string,
+  ): Promise<ZoneTrafficBreakdown> {
+    interface HostStatusRow {
+      count: number;
+      dimensions: { clientRequestHTTPHost?: string; edgeResponseStatus?: number };
+    }
+    interface CountryRow {
+      count: number;
+      dimensions: { clientCountryName?: string };
+    }
+    interface PathRow {
+      count: number;
+      dimensions: { clientRequestPath?: string };
+    }
+    interface MinuteRow {
+      count: number;
+      dimensions: { datetimeMinute?: string };
+    }
+    interface BreakdownGqlResp {
+      viewer: {
+        zones: Array<{
+          byHostStatus?: HostStatusRow[];
+          byCountry?: CountryRow[];
+          byPath?: PathRow[];
+          byMinute?: MinuteRow[];
+        }>;
+      };
+    }
+
+    const fullQuery = `
+      query ZoneAnomalyBreakdown($zoneTag: String!, $since: Time!, $until: Time!, $pathLimit: Int!) {
+        viewer {
+          zones(filter: { zoneTag: $zoneTag }) {
+            byHostStatus: httpRequestsAdaptiveGroups(
+              limit: 100
+              orderBy: [count_DESC]
+              filter: { datetime_geq: $since, datetime_leq: $until }
+            ) {
+              count
+              dimensions {
+                clientRequestHTTPHost
+                edgeResponseStatus
+              }
+            }
+            byCountry: httpRequestsAdaptiveGroups(
+              limit: 20
+              orderBy: [count_DESC]
+              filter: { datetime_geq: $since, datetime_leq: $until }
+            ) {
+              count
+              dimensions {
+                clientCountryName
+              }
+            }
+            byPath: httpRequestsAdaptiveGroups(
+              limit: $pathLimit
+              orderBy: [count_DESC]
+              filter: { datetime_geq: $since, datetime_leq: $until }
+            ) {
+              count
+              dimensions {
+                clientRequestPath
+              }
+            }
+            byMinute: httpRequestsAdaptiveGroups(
+              limit: 65
+              orderBy: [datetimeMinute_ASC]
+              filter: { datetime_geq: $since, datetime_leq: $until }
+            ) {
+              count
+              dimensions {
+                datetimeMinute
+              }
+            }
+          }
+        }
+      }
+    `;
+
+    const basicQuery = `
+      query ZoneAnomalyBreakdownBasic($zoneTag: String!, $since: Time!, $until: Time!) {
+        viewer {
+          zones(filter: { zoneTag: $zoneTag }) {
+            byHostStatus: httpRequestsAdaptiveGroups(
+              limit: 100
+              orderBy: [count_DESC]
+              filter: { datetime_geq: $since, datetime_leq: $until }
+            ) {
+              count
+              dimensions {
+                clientRequestHTTPHost
+                edgeResponseStatus
+              }
+            }
+            byCountry: httpRequestsAdaptiveGroups(
+              limit: 20
+              orderBy: [count_DESC]
+              filter: { datetime_geq: $since, datetime_leq: $until }
+            ) {
+              count
+              dimensions {
+                clientCountryName
+              }
+            }
+          }
+        }
+      }
+    `;
+
+    let partial = false;
+    let zoneData: BreakdownGqlResp["viewer"]["zones"][number] | undefined;
+
+    try {
+      const data = await this.graphql<BreakdownGqlResp>(fullQuery, {
+        zoneTag: zoneId,
+        since: sinceIso,
+        until: untilIso,
+        pathLimit: PATH_QUERY_LIMIT,
+      });
+      zoneData = data.viewer.zones[0];
+    } catch {
+      partial = true;
+      const data = await this.graphql<BreakdownGqlResp>(basicQuery, {
+        zoneTag: zoneId,
+        since: sinceIso,
+        until: untilIso,
+      });
+      zoneData = data.viewer.zones[0];
+    }
+
+    const hostMap = new Map<string, HostBreakdown>();
+    for (const row of zoneData?.byHostStatus ?? []) {
+      const host = row.dimensions?.clientRequestHTTPHost?.trim().toLowerCase() || "(unknown)";
+      const count = row.count ?? 0;
+      const status = row.dimensions?.edgeResponseStatus ?? 0;
+      const entry = hostMap.get(host) ?? {
+        host,
+        requests: 0,
+        status2xx: 0,
+        status301: 0,
+        status302: 0,
+        status3xx: 0,
+        status4xx: 0,
+        status5xx: 0,
+      };
+      entry.requests += count;
+      if (status >= 200 && status < 300) entry.status2xx += count;
+      if (status === 301) entry.status301 += count;
+      if (status === 302) entry.status302 += count;
+      if (status >= 300 && status < 400) entry.status3xx += count;
+      if (status >= 400 && status < 500) entry.status4xx += count;
+      if (status >= 500 && status < 600) entry.status5xx += count;
+      hostMap.set(host, entry);
+    }
+
+    const countryMap = new Map<string, number>();
+    for (const row of zoneData?.byCountry ?? []) {
+      const country = row.dimensions?.clientCountryName?.trim() || "??";
+      countryMap.set(country, (countryMap.get(country) ?? 0) + (row.count ?? 0));
+    }
+
+    const topHosts: HostBreakdown[] = [...hostMap.values()]
+      .sort((a, b) => b.requests - a.requests)
+      .slice(0, 5);
+    const topCountries: CountryBreakdown[] = [...countryMap.entries()]
+      .map(([country, requests]) => ({ country, requests }))
+      .sort((a, b) => b.requests - a.requests)
+      .slice(0, 5);
+
+    let topPaths: PathBreakdown[] = [];
+    let uniquePathCount: number | null = null;
+    let uniquePathsTruncated = false;
+
+    if (!partial && zoneData?.byPath) {
+      const rawPaths = zoneData.byPath;
+      const pathMap = new Map<string, number>();
+      for (const row of rawPaths) {
+        const path = row.dimensions?.clientRequestPath?.trim() || "/";
+        pathMap.set(path, (pathMap.get(path) ?? 0) + (row.count ?? 0));
+      }
+      uniquePathCount = pathMap.size;
+      uniquePathsTruncated = rawPaths.length >= PATH_QUERY_LIMIT;
+      topPaths = [...pathMap.entries()]
+        .map(([path, requests]) => ({ path: path.slice(0, 60), requests }))
+        .sort((a, b) => b.requests - a.requests)
+        .slice(0, 5);
+    }
+
+    const minuteMap = new Map<string, number>();
+    for (const row of zoneData?.byMinute ?? []) {
+      const minute = row.dimensions?.datetimeMinute?.trim();
+      if (!minute) continue;
+      minuteMap.set(minute, (minuteMap.get(minute) ?? 0) + (row.count ?? 0));
+    }
+    const minuteBuckets: MinuteBucket[] = [...minuteMap.entries()]
+      .map(([minute, requests]) => ({ minute, requests }))
+      .sort((a, b) => a.minute.localeCompare(b.minute));
+
+    return {
+      topHosts,
+      topCountries,
+      topPaths,
+      uniquePathCount,
+      uniquePathsTruncated,
+      minuteBuckets,
+      partial,
+    };
+  }
+
+  /**
+   * Auto-detects hostnames protected by Cloudflare Access (Zero Trust) apps.
+   * Requires Account "Access: Apps and Policies: Read" (Zero Trust: Read) permission.
+   * Never throws: reports "unauthorized" or "error" cleanly so callers can fall back
+   * to ACCESS_PROTECTED_HOSTS config without guessing.
+   */
+  async listAccessAppHostnames(): Promise<AccessAppsLookupResult> {
+    interface CfAccessApp {
+      type?: string;
+      domain?: string;
+      self_hosted_domains?: string[];
+      destinations?: Array<{ type?: string; uri?: string }>;
+    }
+
+    const hostPatterns = new Set<string>();
+    let page = 1;
+
+    try {
+      while (page <= 10) {
+        const res = await this.fetcher(
+          `${CF_API_BASE}/accounts/${encodeURIComponent(this.accountId)}/access/apps?per_page=100&page=${page}`,
+          {
+            headers: {
+              Authorization: `Bearer ${this.apiToken}`,
+              "Content-Type": "application/json",
+            },
+          },
+        );
+
+        let json: CfApiEnvelope<CfAccessApp[]> | null = null;
+        try {
+          json = (await res.json()) as CfApiEnvelope<CfAccessApp[]>;
+        } catch {
+          json = null;
+        }
+
+        if (!res.ok || !json?.success) {
+          const msg = json?.errors?.map((e) => e.message).join("; ") || `HTTP ${res.status}`;
+          const isAuthz =
+            res.status === 401 ||
+            res.status === 403 ||
+            Boolean(
+              json?.errors?.some(
+                (e) =>
+                  e.code === 10000 ||
+                  /auth|permission|forbidden|not authorized|access denied/i.test(e.message),
+              ),
+            );
+          return {
+            status: isAuthz ? "unauthorized" : "error",
+            hostPatterns: new Set(),
+            error: msg,
+          };
+        }
+
+        for (const app of json.result ?? []) {
+          const appType = app.type?.toLowerCase();
+          if (appType && NON_HTTP_ACCESS_APP_TYPES.has(appType)) continue;
+
+          const candidates: string[] = [];
+          if (app.domain) candidates.push(app.domain);
+          for (const d of app.self_hosted_domains ?? []) candidates.push(d);
+          for (const dest of app.destinations ?? []) {
+            if ((!dest.type || dest.type === "public") && dest.uri) {
+              candidates.push(dest.uri);
+            }
+          }
+
+          for (const raw of candidates) {
+            const pattern = extractAccessHostPattern(raw);
+            if (pattern) hostPatterns.add(pattern);
+          }
+        }
+
+        const totalPages = json.result_info?.total_pages ?? 1;
+        if (page >= totalPages) break;
+        page += 1;
+      }
+
+      return { status: "ok", hostPatterns };
+    } catch (err) {
+      return {
+        status: "error",
+        hostPatterns: new Set(),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async queryWorkerMetrics(sinceIso: string, untilIso: string): Promise<WorkerWindowMetrics[]> {

@@ -20,6 +20,11 @@
     "ALERT_COOLDOWN_SECONDS": "900",
     "IGNORE_WORKER_NAMES": "cf-sentinel"
   }
+  // Optional fallback list of Cloudflare Access-protected hostnames (comma-separated,
+  // supports "*.example.com") when CLOUDFLARE_API_TOKEN lacks Account Access:Read:
+  // set via `wrangler secret put ACCESS_PROTECTED_HOSTS` or in wrangler.local.jsonc
+  // so no private hostnames are committed to this public repository.
+  //
   // KV binding (SENTINEL_KV) is injected at deploy time via GitHub Actions
   // (see .github/workflows/deploy.yml) or added locally in wrangler.local.jsonc
   // so no real namespace ID is committed to this public repository.

@@ -58,6 +58,7 @@ Create a custom API Token in **Cloudflare Dashboard → My Profile → API Token
 | :--- | :--- | :--- | :--- |
 | Account | Account Analytics | Read | Query `workersInvocationsAdaptive` |
 | Account | Workers Scripts | Read | List all Workers for `/status` |
+| Account | Access: Apps and Policies | Read | *(Optional)* Auto-detect Cloudflare Access-protected hostnames for alert triage |
 | Zone | Zone | Read | Auto-discover all active domains |
 | Zone | Analytics | Read | Query HTTP & Firewall GraphQL metrics |
 | Zone | Zone Settings | Edit | Toggle `security_level` (Under Attack Mode) |
@@ -140,6 +141,7 @@ Thresholds are configured via `[vars]` in `wrangler.jsonc`:
 | `WORKER_DAILY_QUOTA_WARN` | `80000` | Alert when account UTC daily Worker requests reach this threshold |
 | `ALERT_COOLDOWN_SECONDS` | `900` | Cooldown window (seconds) before repeating an alert (bypassed at 2x surge) |
 | `IGNORE_WORKER_NAMES` | `cf-sentinel` | Comma-separated Worker names excluded from self-alerting |
+| `ACCESS_PROTECTED_HOSTS` | *(unset)* | Optional comma-separated Access-protected hostnames (e.g. `app.example.com,*.internal.example.com`) used as fallback when the API token lacks `Access: Apps and Policies: Read`. Set via `wrangler secret put ACCESS_PROTECTED_HOSTS` to keep private hostnames out of git. |
 
 ## Local Development
 
