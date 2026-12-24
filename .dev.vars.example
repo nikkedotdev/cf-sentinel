@@ -6,3 +6,5 @@ TELEGRAM_CHAT_ID=your_telegram_chat_id
 ALLOWED_TELEGRAM_USER_IDS=your_telegram_numeric_user_id
 TELEGRAM_WEBHOOK_SECRET=generate_a_long_random_secret_here
 CF_WEBHOOK_SECRET=generate_another_long_random_secret_here
+# Optional: comma-separated Access-protected hostnames (or "*.domain.tld") fallback if API token lacks Access:Read
+# ACCESS_PROTECTED_HOSTS=app.example.com,*.internal.example.com

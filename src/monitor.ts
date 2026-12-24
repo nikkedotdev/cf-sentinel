@@ -2,11 +2,19 @@ import type { CloudflareClient } from "./cloudflare.ts";
 import { heartbeatStatus } from "./heartbeat.ts";
 import { type InlineKeyboardButton, type TelegramClient, escapeHtml } from "./telegram.ts";
 import {
+  type AccessAppsLookupResult,
   type Env,
+  type HostAccessStatus,
+  type HostBreakdown,
+  type MinuteBucket,
   type PatrolSummary,
   type PendingAction,
+  type SentinelConfig,
   type TopAttackerIp,
   type ZoneInfo,
+  type ZoneTrafficBreakdown,
+  type ZoneWindowMetrics,
+  matchesHostPattern,
   parseConfig,
 } from "./types.ts";
 
@@ -103,6 +111,331 @@ export async function checkCooldown(
   return { send: true, escalated: false };
 }
 
+export type AlertRecommendation = "observe" | "investigate" | "under_attack";
+
+export interface BurstTrendAssessment {
+  ongoing: boolean | null;
+  summary: string;
+}
+
+export interface ZoneTriageAssessment {
+  level: AlertRecommendation;
+  headline: string;
+  guidance: string;
+  showUnderAttackButton: boolean;
+  redirectRatio: number;
+  nonRedirectRequests: number;
+  accessProtectedRatio: number;
+  trend: BurstTrendAssessment;
+  originImpacted: boolean;
+  hostAccessMap: Map<string, HostAccessStatus>;
+}
+
+export function resolveHostAccessStatus(
+  host: string,
+  accessLookup: AccessAppsLookupResult,
+  configPatterns: Set<string>,
+): HostAccessStatus {
+  const normalized = host.trim().toLowerCase();
+  if (normalized && normalized !== "(unknown)") {
+    for (const pattern of accessLookup.hostPatterns) {
+      if (matchesHostPattern(normalized, pattern)) return "protected_api";
+    }
+    for (const pattern of configPatterns) {
+      if (matchesHostPattern(normalized, pattern)) return "protected_config";
+    }
+  }
+  if (accessLookup.status === "ok") return "not_protected";
+  if (accessLookup.status === "unauthorized") return "unknown_no_permission";
+  return "unknown_error";
+}
+
+export function formatAccessBadge(status: HostAccessStatus): string {
+  switch (status) {
+    case "protected_api":
+      return "🔒 Access (API)";
+    case "protected_config":
+      return "🔒 Access (config)";
+    case "not_protected":
+      return "🔓 No Access";
+    case "unknown_no_permission":
+      return "❓ Access unknown (no API perm)";
+    case "unknown_error":
+      return "❓ Access unknown (API error)";
+  }
+}
+
+export function assessBurstTrend(
+  minuteBuckets: MinuteBucket[],
+  windowEndMs: number,
+  zoneReqThreshold: number,
+): BurstTrendAssessment {
+  if (minuteBuckets.length === 0) {
+    return { ongoing: null, summary: "unavailable" };
+  }
+
+  let peak = 0;
+  for (const b of minuteBuckets) {
+    if (b.requests > peak) peak = b.requests;
+  }
+
+  const timeline = minuteBuckets
+    .slice(-6)
+    .map((b) => {
+      const hhmm = b.minute.length >= 16 ? b.minute.slice(11, 16) : b.minute;
+      return `${hhmm}: ${b.requests.toLocaleString("en-US")}`;
+    })
+    .join(" → ");
+
+  // Allow 2.5 minutes for Cloudflare GraphQL Analytics ingestion lag on the latest partial minute
+  const recentCutoffMs = windowEndMs - 2.5 * 60 * 1000;
+  const recentBuckets = minuteBuckets.filter((b) => {
+    const ts = Date.parse(b.minute);
+    return Number.isFinite(ts) && ts >= recentCutoffMs;
+  });
+
+  if (recentBuckets.length === 0) {
+    return { ongoing: false, summary: `subsided (${timeline}; inactive ≥2m)` };
+  }
+
+  const recentMax = recentBuckets.reduce((max, b) => Math.max(max, b.requests), 0);
+  const quietFloor = Math.max(20, Math.floor(zoneReqThreshold / 10));
+
+  if (peak > 0 && recentMax < peak * 0.15 && recentMax < quietFloor) {
+    return { ongoing: false, summary: `subsided (${timeline})` };
+  }
+
+  return { ongoing: true, summary: `ongoing (${timeline})` };
+}
+
+export function assessZoneAnomaly(input: {
+  metrics: ZoneWindowMetrics;
+  breakdown: ZoneTrafficBreakdown | null;
+  accessLookup: AccessAppsLookupResult;
+  config: SentinelConfig;
+  escalated: boolean;
+  windowEndMs: number;
+}): ZoneTriageAssessment {
+  const { metrics, breakdown, accessLookup, config, escalated, windowEndMs } = input;
+  const total = metrics.requests;
+  const redirect301302 = metrics.status301 + metrics.status302;
+  const redirectRatio = total > 0 ? redirect301302 / total : 0;
+  const nonRedirectRequests = Math.max(0, total - metrics.status3xx);
+  const trend = assessBurstTrend(
+    breakdown?.minuteBuckets ?? [],
+    windowEndMs,
+    config.zoneReqThreshold,
+  );
+
+  const hostAccessMap = new Map<string, HostAccessStatus>();
+  let accessProtectedReqs = 0;
+  let hasUnknownAccessHost = false;
+
+  for (const h of breakdown?.topHosts ?? []) {
+    const status = resolveHostAccessStatus(h.host, accessLookup, config.accessProtectedHosts);
+    hostAccessMap.set(h.host, status);
+    if (status === "protected_api" || status === "protected_config") {
+      accessProtectedReqs += h.requests;
+    } else if (status === "unknown_no_permission" || status === "unknown_error") {
+      hasUnknownAccessHost = true;
+    }
+  }
+
+  const accessProtectedRatio = total > 0 ? accessProtectedReqs / total : 0;
+  const dominantHostProtected = accessProtectedRatio >= 0.8;
+  const redirectDominated = redirectRatio >= 0.8;
+
+  const low5xx =
+    metrics.status5xx < Math.min(10, config.zone5xxThreshold) &&
+    (total === 0 || metrics.status5xx / total < 0.01);
+  const noWaf = metrics.wafEvents === 0;
+
+  const origin5xxImpact =
+    metrics.status5xx >= config.zone5xxThreshold ||
+    (metrics.status5xx >= 10 && total > 0 && metrics.status5xx / total >= 0.05);
+  const nonRedirectSurge = nonRedirectRequests >= config.zoneReqThreshold;
+  const wafSurge = metrics.wafEvents >= config.zoneWafThreshold;
+  const originImpacted = origin5xxImpact || nonRedirectSurge;
+
+  // Tier 1: Access-protected redirect scan with low/zero 5xx and no WAF -> Observe only
+  if (dominantHostProtected && redirectDominated && low5xx && noWaf && !originImpacted) {
+    const burstNote = trend.ongoing === false ? "burst already subsided; " : "";
+    return {
+      level: "observe",
+      headline: "Observe — Access-protected redirect burst",
+      guidance: `Observe only — do NOT enable Under Attack Mode. Traffic is concentrated on Access-protected host(s) returning 301/302 redirects (${Math.round(redirectRatio * 100)}%) with low/zero 5xx and no WAF events (${burstNote}origin likely unaffected). Use /status if manual override is needed.`,
+      showUnderAttackButton: false,
+      redirectRatio,
+      nonRedirectRequests,
+      accessProtectedRatio,
+      trend,
+      originImpacted,
+      hostAccessMap,
+    };
+  }
+
+  // Tier 3: Sustained burst + origin impact (5xx surge or non-redirect traffic surge) or active WAF flood -> Escalate
+  const shouldEscalate =
+    (origin5xxImpact &&
+      (trend.ongoing !== false || escalated || metrics.status5xx >= config.zone5xxThreshold)) ||
+    (nonRedirectSurge && (trend.ongoing !== false || escalated)) ||
+    (wafSurge && (originImpacted || trend.ongoing !== false)) ||
+    (escalated && !dominantHostProtected && !redirectDominated);
+
+  if (shouldEscalate) {
+    const impactParts: string[] = [];
+    if (trend.ongoing === true) impactParts.push("ongoing burst");
+    if (escalated) impactParts.push("2x volume escalation");
+    if (origin5xxImpact) impactParts.push(`5xx surge (${metrics.status5xx})`);
+    if (nonRedirectSurge) {
+      impactParts.push(
+        `non-redirect traffic (${nonRedirectRequests.toLocaleString("en-US")} req/5m)`,
+      );
+    }
+    if (wafSurge) impactParts.push(`WAF events (${metrics.wafEvents})`);
+
+    return {
+      level: "under_attack",
+      headline: "Escalate — sustained origin impact / active attack",
+      guidance: `Consider enabling Under Attack Mode or blocking top attacking IPs. Active signals: ${impactParts.join("; ")}.`,
+      showUnderAttackButton: true,
+      redirectRatio,
+      nonRedirectRequests,
+      accessProtectedRatio,
+      trend,
+      originImpacted,
+      hostAccessMap,
+    };
+  }
+
+  // Tier 2: Ambiguous / subsided / Access unverified -> Review before zone-wide mitigation
+  const reviewReasons: string[] = [];
+  if (redirectDominated && hasUnknownAccessHost) {
+    reviewReasons.push(
+      "mostly 301/302 redirects, but Access protection could not be verified (grant Account Access:Read permission or configure ACCESS_PROTECTED_HOSTS)",
+    );
+  } else if (redirectDominated) {
+    reviewReasons.push("mostly 301/302 redirects on host(s) without verified Access protection");
+  }
+  if (trend.ongoing === false) {
+    reviewReasons.push("burst appears to have subsided");
+  }
+  if (!originImpacted && low5xx) {
+    reviewReasons.push("low/zero 5xx");
+  }
+
+  return {
+    level: "investigate",
+    headline: "Review — verify before zone-wide Under Attack",
+    guidance: `Review host and logs before enabling zone-wide Under Attack (${reviewReasons.join("; ") || "no sustained origin impact confirmed"}). Use /status if manual override is needed.`,
+    showUnderAttackButton: false,
+    redirectRatio,
+    nonRedirectRequests,
+    accessProtectedRatio,
+    trend,
+    originImpacted,
+    hostAccessMap,
+  };
+}
+
+function formatHostStatusSummary(h: HostBreakdown): string {
+  const parts: string[] = [];
+  const redir = h.status301 + h.status302;
+  if (redir > 0) parts.push(`301/302: ${redir.toLocaleString("en-US")}`);
+  if (h.status2xx > 0) parts.push(`2xx: ${h.status2xx.toLocaleString("en-US")}`);
+  if (h.status4xx > 0) parts.push(`4xx: ${h.status4xx.toLocaleString("en-US")}`);
+  if (h.status5xx > 0) parts.push(`5xx: ${h.status5xx.toLocaleString("en-US")}`);
+  return parts.length > 0 ? parts.join(", ") : "other";
+}
+
+export function formatBreakdownSections(
+  metrics: ZoneWindowMetrics,
+  breakdown: ZoneTrafficBreakdown | null,
+  hostAccessMap: Map<string, HostAccessStatus>,
+  accessLookup: AccessAppsLookupResult,
+  configPatterns: Set<string>,
+): string[] {
+  const total = Math.max(1, metrics.requests);
+  const lines: string[] = [];
+
+  if (!breakdown) {
+    lines.push("<b>Traffic Breakdown:</b> <i>Unavailable (GraphQL breakdown failed)</i>");
+    return lines;
+  }
+
+  // Top Hosts
+  lines.push("<b>Top Hosts:</b>");
+  if (breakdown.topHosts.length === 0) {
+    lines.push("<i>No host data in window</i>");
+  } else {
+    breakdown.topHosts.forEach((h, idx) => {
+      const pct = Math.round((h.requests / total) * 100);
+      const accessStatus =
+        hostAccessMap.get(h.host) ?? resolveHostAccessStatus(h.host, accessLookup, configPatterns);
+      lines.push(
+        `${idx + 1}. <code>${escapeHtml(h.host)}</code> — <b>${h.requests.toLocaleString("en-US")}</b> (${pct}%) [${formatHostStatusSummary(h)}] · ${formatAccessBadge(accessStatus)}`,
+      );
+    });
+  }
+
+  // Top Countries
+  if (breakdown.topCountries.length > 0) {
+    const countrySummary = breakdown.topCountries
+      .map(
+        (c) =>
+          `${escapeHtml(c.country)}: <b>${c.requests.toLocaleString("en-US")}</b> (${Math.round((c.requests / total) * 100)}%)`,
+      )
+      .join(", ");
+    lines.push("", `<b>Top Countries:</b> ${countrySummary}`);
+  }
+
+  // Top Paths / Unique Path Count
+  if (breakdown.uniquePathCount !== null) {
+    const uniqueLabel = breakdown.uniquePathsTruncated
+      ? `${breakdown.uniquePathCount}+ unique`
+      : `${breakdown.uniquePathCount} unique`;
+    const topPathShare =
+      breakdown.topPaths[0] && metrics.requests > 0
+        ? breakdown.topPaths[0].requests / metrics.requests
+        : 0;
+    const isDispersed =
+      (breakdown.uniquePathsTruncated || breakdown.uniquePathCount >= 20) && topPathShare < 0.15;
+    const pathHeader = isDispersed
+      ? `<b>Paths (${uniqueLabel} · dispersed scan):</b>`
+      : `<b>Paths (${uniqueLabel}):</b>`;
+
+    if (breakdown.topPaths.length > 0) {
+      const topPathItems = breakdown.topPaths
+        .map((p) => `<code>${escapeHtml(p.path)}</code> (${p.requests.toLocaleString("en-US")})`)
+        .join(", ");
+      lines.push("", pathHeader, topPathItems);
+    } else {
+      lines.push("", pathHeader, "<i>No path data</i>");
+    }
+  } else if (breakdown.partial) {
+    lines.push("", "<b>Paths:</b> <i>Unavailable on current GraphQL query</i>");
+  }
+
+  // Honest Access API limitation note when API failed or lacked permissions
+  if (accessLookup.status === "unauthorized") {
+    const fallbackNote =
+      configPatterns.size > 0
+        ? `using ACCESS_PROTECTED_HOSTS config (${configPatterns.size} pattern${configPatterns.size === 1 ? "" : "s"})`
+        : "no ACCESS_PROTECTED_HOSTS configured";
+    lines.push(
+      "",
+      `<i>ℹ️ Access auto-detection unavailable (token lacks Account Access:Read); ${fallbackNote}.</i>`,
+    );
+  } else if (accessLookup.status === "error") {
+    lines.push(
+      "",
+      `<i>ℹ️ Access auto-detection error (${escapeHtml(accessLookup.error ?? "unknown")}); falling back to config only.</i>`,
+    );
+  }
+
+  return lines;
+}
+
 export function formatTopIpsLines(topIps: TopAttackerIp[]): string {
   if (topIps.length === 0) return "<i>No firewall events in window</i>";
   return topIps
@@ -118,17 +451,26 @@ export async function buildZoneActionKeyboard(
   zone: Pick<ZoneInfo, "id" | "name">,
   securityLevel: string,
   topIps: TopAttackerIp[],
+  options: { includeUnderAttackOn?: boolean } = {},
 ): Promise<InlineKeyboardButton[][]> {
   const rows: InlineKeyboardButton[][] = [];
   if (!kv) return rows;
 
   const isUnderAttack = securityLevel === "under_attack";
-  const toggleAction: PendingAction = isUnderAttack
-    ? { type: "under_attack_off", zoneId: zone.id, zoneName: zone.name }
-    : { type: "under_attack_on", zoneId: zone.id, zoneName: zone.name };
+  const includeUnderAttackOn = options.includeUnderAttackOn ?? true;
+  const showToggle = isUnderAttack || includeUnderAttackOn;
+
+  const togglePromise = showToggle
+    ? storePendingAction(
+        kv,
+        isUnderAttack
+          ? { type: "under_attack_off", zoneId: zone.id, zoneName: zone.name }
+          : { type: "under_attack_on", zoneId: zone.id, zoneName: zone.name },
+      )
+    : Promise.resolve(null);
 
   const [toggleId, refreshId] = await Promise.all([
-    storePendingAction(kv, toggleAction),
+    togglePromise,
     storePendingAction(kv, { type: "refresh_top", zoneId: zone.id, zoneName: zone.name }),
   ]);
 
@@ -198,6 +540,14 @@ export async function runPatrol(
     summary.errors.push(`Zones list failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 
+  let accessLookupPromise: Promise<AccessAppsLookupResult> | null = null;
+  const getAccessLookup = (): Promise<AccessAppsLookupResult> => {
+    if (!accessLookupPromise) {
+      accessLookupPromise = cf.listAccessAppHostnames();
+    }
+    return accessLookupPromise;
+  };
+
   for (const zone of zones) {
     try {
       const metrics = await cf.queryZoneMetrics(zone.id, windowStart, windowEnd);
@@ -206,7 +556,7 @@ export async function runPatrol(
 
       if (metrics.requests >= cfg.zoneReqThreshold) {
         reasons.push(
-          `Traffic spike: <b>${metrics.requests}</b> req/5m (≥ ${cfg.zoneReqThreshold})`,
+          `Traffic spike: <b>${metrics.requests.toLocaleString("en-US")}</b> req/5m (≥ ${cfg.zoneReqThreshold.toLocaleString("en-US")})`,
         );
         peakMetric = Math.max(peakMetric, metrics.requests);
       }
@@ -233,26 +583,83 @@ export async function runPatrol(
         continue;
       }
 
-      const secLevel = await cf.getZoneSecurityLevel(zone.id).catch(() => "unknown");
+      const [secLevel, breakdown, accessLookup] = await Promise.all([
+        cf.getZoneSecurityLevel(zone.id).catch(() => "unknown"),
+        cf.queryZoneBreakdown(zone.id, windowStart, windowEnd).catch(() => null),
+        getAccessLookup(),
+      ]);
+
+      const assessment = assessZoneAnomaly({
+        metrics,
+        breakdown,
+        accessLookup,
+        config: cfg,
+        escalated: cd.escalated,
+        windowEndMs: nowMs,
+      });
+
       const keyboard = await buildZoneActionKeyboard(
         env.SENTINEL_KV,
         zone,
         secLevel,
         metrics.topIps,
+        { includeUnderAttackOn: assessment.showUnderAttackButton },
       );
 
-      const header = cd.escalated
-        ? `🚨 <b>[ESCALATION] Domain Under Attack: ${escapeHtml(zone.name)}</b>`
-        : `🚨 <b>Domain Anomaly Detected: ${escapeHtml(zone.name)}</b>`;
+      const levelTag =
+        assessment.level === "observe" ? "ℹ️" : assessment.level === "under_attack" ? "🚨" : "⚠️";
+      const levelLabel =
+        assessment.level === "observe"
+          ? "Observe"
+          : assessment.level === "under_attack"
+            ? "Escalate"
+            : "Review";
+      const escalationPrefix = cd.escalated ? "[ESCALATION] " : "";
+      const header = `${levelTag} <b>${escalationPrefix}Domain Anomaly [${levelLabel}]: ${escapeHtml(zone.name)}</b>`;
+
+      const primaryHost = breakdown?.topHosts[0];
+      const primaryHostLine = primaryHost
+        ? `Primary host: <code>${escapeHtml(primaryHost.host)}</code> (${Math.round((primaryHost.requests / Math.max(1, metrics.requests)) * 100)}%)`
+        : null;
+
+      const other3xx = Math.max(0, metrics.status3xx - metrics.status301 - metrics.status302);
+      const statusParts = [
+        `301: <b>${metrics.status301.toLocaleString("en-US")}</b>`,
+        `302: <b>${metrics.status302.toLocaleString("en-US")}</b>`,
+        ...(other3xx > 0 ? [`other 3xx: <b>${other3xx.toLocaleString("en-US")}</b>`] : []),
+        `4xx: <b>${metrics.status4xx.toLocaleString("en-US")}</b>`,
+        `5xx: <b>${metrics.status5xx.toLocaleString("en-US")}</b>`,
+        `2xx: <b>${metrics.status2xx.toLocaleString("en-US")}</b>`,
+      ];
+
+      const recIcon =
+        assessment.level === "observe" ? "👀" : assessment.level === "under_attack" ? "🛡️" : "🔎";
+
+      const breakdownLines = formatBreakdownSections(
+        metrics,
+        breakdown,
+        assessment.hostAccessMap,
+        accessLookup,
+        cfg.accessProtectedHosts,
+      );
 
       const text = [
         header,
+        ...(primaryHostLine ? [primaryHostLine] : []),
         "",
         ...reasons.map((r) => `• ${r}`),
-        `• 4xx: <b>${metrics.status4xx}</b> | Security: <code>${escapeHtml(secLevel)}</code>`,
+        `• Status: ${statusParts.join(" | ")}`,
+        `• Redirects: <b>${Math.round(assessment.redirectRatio * 100)}%</b> | Non-redirect: <b>${assessment.nonRedirectRequests.toLocaleString("en-US")}</b> | WAF: <b>${metrics.wafEvents}</b> | Security: <code>${escapeHtml(secLevel)}</code>`,
+        `• Trend: <b>${escapeHtml(assessment.trend.summary)}</b>`,
+        "",
+        ...breakdownLines,
         "",
         "<b>Top Attacking IPs (5m WAF):</b>",
         formatTopIpsLines(metrics.topIps.slice(0, 3)),
+        "",
+        "<b>Recommendation:</b>",
+        `${recIcon} <b>${escapeHtml(assessment.headline)}</b>`,
+        escapeHtml(assessment.guidance),
         ...(env.SENTINEL_KV
           ? []
           : ["", "<i>⚠️ SENTINEL_KV unbound — one-click action buttons disabled.</i>"]),

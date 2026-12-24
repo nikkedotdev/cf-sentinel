@@ -15,6 +15,7 @@ export interface Env {
   WORKER_DAILY_QUOTA_WARN?: string;
   ALERT_COOLDOWN_SECONDS?: string;
   IGNORE_WORKER_NAMES?: string;
+  ACCESS_PROTECTED_HOSTS?: string;
 }
 
 export interface SentinelConfig {
@@ -26,6 +27,7 @@ export interface SentinelConfig {
   workerDailyQuotaWarn: number;
   alertCooldownSeconds: number;
   ignoreWorkerNames: Set<string>;
+  accessProtectedHosts: Set<string>;
 }
 
 export interface ZoneInfo {
@@ -45,11 +47,64 @@ export interface TopAttackerIp {
 
 export interface ZoneWindowMetrics {
   requests: number;
+  status2xx: number;
+  status301: number;
+  status302: number;
+  status3xx: number;
   status4xx: number;
   status5xx: number;
   wafEvents: number;
   topIps: TopAttackerIp[];
 }
+
+export interface HostBreakdown {
+  host: string;
+  requests: number;
+  status2xx: number;
+  status301: number;
+  status302: number;
+  status3xx: number;
+  status4xx: number;
+  status5xx: number;
+}
+
+export interface CountryBreakdown {
+  country: string;
+  requests: number;
+}
+
+export interface PathBreakdown {
+  path: string;
+  requests: number;
+}
+
+export interface MinuteBucket {
+  minute: string;
+  requests: number;
+}
+
+export interface ZoneTrafficBreakdown {
+  topHosts: HostBreakdown[];
+  topCountries: CountryBreakdown[];
+  topPaths: PathBreakdown[];
+  uniquePathCount: number | null;
+  uniquePathsTruncated: boolean;
+  minuteBuckets: MinuteBucket[];
+  partial?: boolean;
+}
+
+export interface AccessAppsLookupResult {
+  status: "ok" | "unauthorized" | "error";
+  hostPatterns: Set<string>;
+  error?: string;
+}
+
+export type HostAccessStatus =
+  | "protected_api"
+  | "protected_config"
+  | "not_protected"
+  | "unknown_no_permission"
+  | "unknown_error";
 
 export interface WorkerWindowMetrics {
   scriptName: string;
@@ -80,6 +135,43 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+const HOST_PATTERN_RE =
+  /^(\*\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+
+/**
+ * Normalizes a host or Cloudflare Access domain/URI entry into a host-wide pattern
+ * (e.g. "beszel.example.com" or "*.example.com"). Returns null for path-scoped entries
+ * like "example.com/admin" so subpath apps are never mislabeled as host-wide protection.
+ */
+export function extractAccessHostPattern(raw: string): string | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+
+  const withoutScheme = trimmed.replace(/^https?:\/\//, "");
+  const slashIdx = withoutScheme.indexOf("/");
+  const hostAndPort = slashIdx === -1 ? withoutScheme : withoutScheme.slice(0, slashIdx);
+  const pathPart = slashIdx === -1 ? "" : withoutScheme.slice(slashIdx);
+
+  if (pathPart && pathPart !== "/" && pathPart !== "/*") {
+    return null;
+  }
+
+  const host = hostAndPort.replace(/:\d+$/, "");
+  return HOST_PATTERN_RE.test(host) ? host : null;
+}
+
+export function matchesHostPattern(host: string, pattern: string): boolean {
+  const normalizedHost = host.trim().toLowerCase();
+  const normalizedPattern = pattern.trim().toLowerCase();
+  if (!normalizedHost || !normalizedPattern) return false;
+  if (normalizedHost === normalizedPattern) return true;
+  if (normalizedPattern.startsWith("*.")) {
+    const suffix = normalizedPattern.slice(1);
+    return normalizedHost.endsWith(suffix) && normalizedHost.length > suffix.length;
+  }
+  return false;
+}
+
 export function parseConfig(env: Env): SentinelConfig {
   const ignoreSet = new Set(
     (env.IGNORE_WORKER_NAMES ?? "cf-sentinel")
@@ -87,6 +179,12 @@ export function parseConfig(env: Env): SentinelConfig {
       .map((s) => s.trim())
       .filter(Boolean),
   );
+
+  const accessProtectedHosts = new Set<string>();
+  for (const entry of (env.ACCESS_PROTECTED_HOSTS ?? "").split(",")) {
+    const normalized = extractAccessHostPattern(entry);
+    if (normalized) accessProtectedHosts.add(normalized);
+  }
 
   return {
     zoneReqThreshold: parsePositiveInt(env.ZONE_REQ_THRESHOLD, 1000),
@@ -97,6 +195,7 @@ export function parseConfig(env: Env): SentinelConfig {
     workerDailyQuotaWarn: parsePositiveInt(env.WORKER_DAILY_QUOTA_WARN, 80000),
     alertCooldownSeconds: parsePositiveInt(env.ALERT_COOLDOWN_SECONDS, 900),
     ignoreWorkerNames: ignoreSet,
+    accessProtectedHosts,
   };
 }
 

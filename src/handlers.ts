@@ -2,16 +2,24 @@ import type { CloudflareClient } from "./cloudflare.ts";
 import {
   buildZoneActionKeyboard,
   deletePendingAction,
+  formatBreakdownSections,
   formatTopIpsLines,
   getPreviousSecurityLevel,
   readPendingAction,
+  resolveHostAccessStatus,
   runPatrol,
   savePreviousSecurityLevel,
   sendStatusReport,
   storePendingAction,
 } from "./monitor.ts";
 import { type TelegramClient, type TelegramUpdate, escapeHtml, isAllowedUser } from "./telegram.ts";
-import { type Env, type PendingAction, timingSafeEqual } from "./types.ts";
+import {
+  type Env,
+  type HostAccessStatus,
+  type PendingAction,
+  parseConfig,
+  timingSafeEqual,
+} from "./types.ts";
 
 interface CloudflareNotificationPayload {
   name?: string;
@@ -87,12 +95,24 @@ async function sendTopIpsForZone(
   zoneId: string,
   zoneName: string,
 ): Promise<void> {
+  const cfg = parseConfig(env);
   const now = new Date();
   const since = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
-  const [metrics, secLevel] = await Promise.all([
-    cf.queryZoneMetrics(zoneId, since, now.toISOString(), 250),
+  const until = now.toISOString();
+  const [metrics, secLevel, breakdown, accessLookup] = await Promise.all([
+    cf.queryZoneMetrics(zoneId, since, until, 250),
     cf.getZoneSecurityLevel(zoneId).catch(() => "unknown"),
+    cf.queryZoneBreakdown(zoneId, since, until).catch(() => null),
+    cf.listAccessAppHostnames(),
   ]);
+
+  const hostAccessMap = new Map<string, HostAccessStatus>();
+  for (const h of breakdown?.topHosts ?? []) {
+    hostAccessMap.set(
+      h.host,
+      resolveHostAccessStatus(h.host, accessLookup, cfg.accessProtectedHosts),
+    );
+  }
 
   const keyboard = await buildZoneActionKeyboard(
     env.SENTINEL_KV,
@@ -101,10 +121,21 @@ async function sendTopIpsForZone(
     metrics.topIps,
   );
 
+  const breakdownLines = formatBreakdownSections(
+    metrics,
+    breakdown,
+    hostAccessMap,
+    accessLookup,
+    cfg.accessProtectedHosts,
+  );
+
   const text = [
-    `🔍 <b>Top Attacking IPs (Last 1h): ${escapeHtml(zoneName)}</b>`,
-    `Requests: <b>${metrics.requests}</b> | 5xx: <b>${metrics.status5xx}</b> | WAF: <b>${metrics.wafEvents}</b> | Security: <code>${escapeHtml(secLevel)}</code>`,
+    `🔍 <b>Zone Traffic & Top IPs (Last 1h): ${escapeHtml(zoneName)}</b>`,
+    `Requests: <b>${metrics.requests.toLocaleString("en-US")}</b> | 301: <b>${metrics.status301}</b> | 302: <b>${metrics.status302}</b> | 4xx: <b>${metrics.status4xx}</b> | 5xx: <b>${metrics.status5xx}</b> | WAF: <b>${metrics.wafEvents}</b> | Security: <code>${escapeHtml(secLevel)}</code>`,
     "",
+    ...breakdownLines,
+    "",
+    "<b>Top Attacking IPs (1h WAF):</b>",
     formatTopIpsLines(metrics.topIps),
   ].join("\n");
 
