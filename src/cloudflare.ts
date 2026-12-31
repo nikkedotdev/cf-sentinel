@@ -4,11 +4,13 @@ import {
   type HostBreakdown,
   type MinuteBucket,
   type PathBreakdown,
+  type PathTrafficSummary,
   type TopAttackerIp,
   type WorkerWindowMetrics,
   type ZoneInfo,
   type ZoneTrafficBreakdown,
   type ZoneWindowMetrics,
+  classifyPathTraffic,
   extractAccessHostPattern,
 } from "./types.ts";
 
@@ -514,6 +516,7 @@ export class CloudflareClient {
     let topPaths: PathBreakdown[] = [];
     let uniquePathCount: number | null = null;
     let uniquePathsTruncated = false;
+    let pathSummary: PathTrafficSummary | undefined;
 
     if (!partial && zoneData?.byPath) {
       const rawPaths = zoneData.byPath;
@@ -524,6 +527,9 @@ export class CloudflareClient {
       }
       uniquePathCount = pathMap.size;
       uniquePathsTruncated = rawPaths.length >= PATH_QUERY_LIMIT;
+      pathSummary = classifyPathTraffic(
+        [...pathMap.entries()].map(([path, requests]) => ({ path, requests })),
+      );
       topPaths = [...pathMap.entries()]
         .map(([path, requests]) => ({ path: path.slice(0, 60), requests }))
         .sort((a, b) => b.requests - a.requests)
@@ -547,6 +553,7 @@ export class CloudflareClient {
       uniquePathCount,
       uniquePathsTruncated,
       minuteBuckets,
+      pathSummary,
       partial,
     };
   }

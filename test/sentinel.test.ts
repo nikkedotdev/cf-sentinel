@@ -6,6 +6,7 @@ import { TelegramClient, escapeHtml, isAllowedUser } from "../src/telegram.ts";
 import {
   type Env,
   extractAccessHostPattern,
+  isScannerProbePath,
   matchesHostPattern,
   parseConfig,
   timingSafeEqual,
@@ -1228,5 +1229,495 @@ describe("Telegram commands /status, /check, /top remain functional", () => {
     expect(String(tgSent[2]?.text)).toContain("Zone Traffic & Top IPs (Last 1h): example.uk");
     expect(String(tgSent[2]?.text)).toContain("beszel.example.uk");
     expect(String(tgSent[2]?.text)).toContain("🔒 Access (API)");
+  });
+});
+
+describe("Subsided scanner-probe 5xx triage & fail-safe rules", () => {
+  function makeWordPressScannerPaths(): Array<{
+    count: number;
+    dimensions: { clientRequestPath: string };
+  }> {
+    // 105 unique WordPress/PHP webshell probe paths summing to 197 requests
+    const fixed = [
+      { path: "/moon.php", count: 5 },
+      { path: "/wp-includes/js/", count: 4 },
+      { path: "/01.php", count: 4 },
+      { path: "/wp-login.php", count: 3 },
+      { path: "/xmlrpc.php", count: 3 },
+    ];
+    // Remaining 100 paths: 78 with count=2, 22 with count=1 -> 156 + 22 = 178 (+ 19 = 197)
+    const rest = Array.from({ length: 100 }, (_, idx) => ({
+      path:
+        idx % 3 === 0
+          ? `/wp-content/plugins/probe-${idx}.php`
+          : idx % 3 === 1
+            ? `/wp-includes/js/probe-${idx}/`
+            : `/shell-${idx}.php`,
+      count: idx < 78 ? 2 : 1,
+    }));
+    return [...fixed, ...rest].map((p) => ({
+      count: p.count,
+      dimensions: { clientRequestPath: p.path },
+    }));
+  }
+
+  it("classifies scanner/webshell/CMS probe paths with high precision and spares normal routes", () => {
+    for (const probe of [
+      "/moon.php",
+      "/01.php",
+      "/wp-includes/js/",
+      "/wp-admin/install.php",
+      "/wp-login.php",
+      "/wordpress/",
+      "/xmlrpc.php",
+      "/.env",
+      "/.env.production",
+      "/.git/config",
+      "/phpmyadmin/",
+      "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php",
+    ]) {
+      expect(isScannerProbePath(probe), probe).toBe(true);
+    }
+
+    for (const normal of [
+      "/",
+      "/index.html",
+      "/about",
+      "/api/v1/orders",
+      "/assets/app.js",
+      "/blog/why-i-left-wordpress",
+      "/docs/wordpress-migration",
+      "/.well-known/acme-challenge/token123",
+      "/.well-known/security.txt",
+    ]) {
+      expect(isScannerProbePath(normal), normal).toBe(false);
+    }
+  });
+
+  it("2026-12-31 incident fixture (197 req, 134x404, 63x504, 0x2xx, subsided, 105 scanner paths) downgrades to Review and hides Under Attack button", async () => {
+    const kv = new MemoryKV();
+    const env = makeEnv(kv, {
+      ZONE_REQ_THRESHOLD: "1000",
+      ZONE_5XX_THRESHOLD: "50",
+      ZONE_WAF_THRESHOLD: "50",
+    });
+    const tgCalls: Array<{ body: Record<string, unknown> }> = [];
+
+    const cfFetch: typeof fetch = (async (url, init) => {
+      const u = String(url);
+      if (u.includes("/zones?")) {
+        return Response.json({
+          success: true,
+          result: [
+            {
+              id: "zone_ex",
+              name: "example.uk",
+              status: "active",
+              plan: { name: "Free" },
+            },
+          ],
+          result_info: { page: 1, total_pages: 1 },
+        });
+      }
+      if (u.includes("/settings/security_level")) {
+        return Response.json({ success: true, result: { value: "medium" } });
+      }
+      if (u.includes("/access/apps")) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            errors: [{ code: 10000, message: "Authentication error" }],
+          }),
+          { status: 403 },
+        );
+      }
+      if (u.includes("/graphql")) {
+        const payload = JSON.parse(String(init?.body)) as { query: string };
+        if (payload.query.includes("ZoneSecurityWindow")) {
+          return Response.json({
+            data: {
+              viewer: {
+                zones: [
+                  {
+                    httpRequestsAdaptiveGroups: [
+                      { count: 134, dimensions: { edgeResponseStatus: 404 } },
+                      { count: 63, dimensions: { edgeResponseStatus: 504 } },
+                    ],
+                    firewallEventsAdaptive: [],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        if (payload.query.includes("ZoneAnomalyBreakdown")) {
+          return Response.json({
+            data: {
+              viewer: {
+                zones: [
+                  {
+                    byHostStatus: [
+                      {
+                        count: 134,
+                        dimensions: {
+                          clientRequestHTTPHost: "example.uk",
+                          edgeResponseStatus: 404,
+                        },
+                      },
+                      {
+                        count: 63,
+                        dimensions: {
+                          clientRequestHTTPHost: "example.uk",
+                          edgeResponseStatus: 504,
+                        },
+                      },
+                    ],
+                    byCountry: [{ count: 197, dimensions: { clientCountryName: "US" } }],
+                    byPath: makeWordPressScannerPaths(),
+                    byMinute: [
+                      { count: 197, dimensions: { datetimeMinute: "2026-12-31T08:12:00Z" } },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return Response.json({
+          data: { viewer: { accounts: [{ workersInvocationsAdaptive: [] }] } },
+        });
+      }
+      throw new Error(`Unexpected CF URL: ${u}`);
+    }) as typeof fetch;
+
+    const tgFetch: typeof fetch = (async (_url, init) => {
+      tgCalls.push({ body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    const cf = new CloudflareClient("acc_test_123", "cf_tok_test", cfFetch);
+    const tg = new TelegramClient("tg_bot_test", tgFetch);
+
+    const summary = await runPatrol(env, cf, tg, { now: new Date("2026-12-31T08:16:00Z") });
+    expect(summary.alertsTriggered).toBe(1);
+    expect(summary.errors).toEqual([]);
+
+    const alertText = String(tgCalls[0]?.body.text);
+    expect(alertText).toContain("Domain Anomaly [Review]: example.uk");
+    expect(alertText).toContain("5xx: <b>63</b>");
+    expect(alertText).toContain("2xx: <b>0</b>");
+    expect(alertText).toContain("subsided");
+    expect(alertText).toContain("105 unique · dispersed scanner probes");
+    expect(alertText).toContain("subsided scanner probe (no 2xx responses)");
+    expect(alertText).toContain("No need to enable Under Attack Mode or block IPs");
+
+    const markup = tgCalls[0]?.body.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+    };
+    const buttonTexts = markup.inline_keyboard.flat().map((b) => b.text);
+    expect(buttonTexts).toContain("🔍 Refresh Top IPs");
+    expect(buttonTexts.some((t) => t.includes("Enable Under Attack"))).toBe(false);
+  });
+
+  it("retains Escalate for the same scanner 5xx volume when burst is sustained/active", () => {
+    const cfg = parseConfig(
+      makeEnv(undefined, { ZONE_REQ_THRESHOLD: "1000", ZONE_5XX_THRESHOLD: "50" }),
+    );
+    const assessment = assessZoneAnomaly({
+      metrics: {
+        requests: 197,
+        status2xx: 0,
+        status301: 0,
+        status302: 0,
+        status3xx: 0,
+        status4xx: 134,
+        status5xx: 63,
+        wafEvents: 0,
+        topIps: [],
+      },
+      breakdown: {
+        topHosts: [
+          {
+            host: "example.uk",
+            requests: 197,
+            status2xx: 0,
+            status301: 0,
+            status302: 0,
+            status3xx: 0,
+            status4xx: 134,
+            status5xx: 63,
+          },
+        ],
+        topCountries: [{ country: "US", requests: 197 }],
+        topPaths: [{ path: "/moon.php", requests: 5 }],
+        uniquePathCount: 105,
+        uniquePathsTruncated: false,
+        pathSummary: { analyzedRequests: 197, scannerRequests: 197, normalRequests: 0 },
+        minuteBuckets: [
+          { minute: "2026-12-31T08:14:00Z", requests: 90 },
+          { minute: "2026-12-31T08:15:00Z", requests: 107 },
+        ],
+      },
+      accessLookup: { status: "ok", hostPatterns: new Set() },
+      config: cfg,
+      escalated: false,
+      windowEndMs: Date.parse("2026-12-31T08:16:00Z"),
+    });
+
+    expect(assessment.trend.ongoing).toBe(true);
+    expect(assessment.level).toBe("under_attack");
+    expect(assessment.showUnderAttackButton).toBe(true);
+  });
+
+  it("retains Escalate when normal (non-scanner) paths produce 5xx even if burst subsided", () => {
+    const cfg = parseConfig(
+      makeEnv(undefined, { ZONE_REQ_THRESHOLD: "1000", ZONE_5XX_THRESHOLD: "50" }),
+    );
+    const assessment = assessZoneAnomaly({
+      metrics: {
+        requests: 197,
+        status2xx: 0,
+        status301: 0,
+        status302: 0,
+        status3xx: 0,
+        status4xx: 134,
+        status5xx: 63,
+        wafEvents: 0,
+        topIps: [],
+      },
+      breakdown: {
+        topHosts: [
+          {
+            host: "example.uk",
+            requests: 197,
+            status2xx: 0,
+            status301: 0,
+            status302: 0,
+            status3xx: 0,
+            status4xx: 134,
+            status5xx: 63,
+          },
+        ],
+        topCountries: [{ country: "GB", requests: 197 }],
+        topPaths: [
+          { path: "/api/orders", requests: 120 },
+          { path: "/checkout", requests: 77 },
+        ],
+        uniquePathCount: 2,
+        uniquePathsTruncated: false,
+        pathSummary: { analyzedRequests: 197, scannerRequests: 0, normalRequests: 197 },
+        minuteBuckets: [{ minute: "2026-12-31T08:12:00Z", requests: 197 }],
+      },
+      accessLookup: { status: "ok", hostPatterns: new Set() },
+      config: cfg,
+      escalated: false,
+      windowEndMs: Date.parse("2026-12-31T08:16:00Z"),
+    });
+
+    expect(assessment.trend.ongoing).toBe(false);
+    expect(assessment.level).toBe("under_attack");
+    expect(assessment.showUnderAttackButton).toBe(true);
+  });
+
+  it("retains Escalate when sensitive/scanner paths return any 2xx (with or without 5xx)", () => {
+    const cfg = parseConfig(
+      makeEnv(undefined, {
+        ZONE_REQ_THRESHOLD: "1000",
+        ZONE_5XX_THRESHOLD: "50",
+        ZONE_WAF_THRESHOLD: "50",
+      }),
+    );
+    const baseBreakdown = {
+      topHosts: [
+        {
+          host: "example.uk",
+          requests: 197,
+          status2xx: 4,
+          status301: 0,
+          status302: 0,
+          status3xx: 0,
+          status4xx: 130,
+          status5xx: 63,
+        },
+      ],
+      topCountries: [{ country: "US", requests: 197 }],
+      topPaths: [
+        { path: "/.env", requests: 100 },
+        { path: "/moon.php", requests: 97 },
+      ],
+      uniquePathCount: 2,
+      uniquePathsTruncated: false,
+      pathSummary: { analyzedRequests: 197, scannerRequests: 197, normalRequests: 0 },
+      minuteBuckets: [{ minute: "2026-12-31T08:12:00Z", requests: 197 }],
+    };
+
+    const with5xx = assessZoneAnomaly({
+      metrics: {
+        requests: 197,
+        status2xx: 4,
+        status301: 0,
+        status302: 0,
+        status3xx: 0,
+        status4xx: 130,
+        status5xx: 63,
+        wafEvents: 0,
+        topIps: [],
+      },
+      breakdown: baseBreakdown,
+      accessLookup: { status: "ok", hostPatterns: new Set() },
+      config: cfg,
+      escalated: false,
+      windowEndMs: Date.parse("2026-12-31T08:16:00Z"),
+    });
+    expect(with5xx.level).toBe("under_attack");
+    expect(with5xx.showUnderAttackButton).toBe(true);
+    expect(with5xx.guidance).toContain("2xx responses on scanner/sensitive paths (4)");
+
+    // Even with 0 5xx (e.g. WAF-triggered subsided scan), 2xx on sensitive paths must still escalate
+    const without5xx = assessZoneAnomaly({
+      metrics: {
+        requests: 197,
+        status2xx: 3,
+        status301: 0,
+        status302: 0,
+        status3xx: 0,
+        status4xx: 194,
+        status5xx: 0,
+        wafEvents: 60,
+        topIps: [],
+      },
+      breakdown: baseBreakdown,
+      accessLookup: { status: "ok", hostPatterns: new Set() },
+      config: cfg,
+      escalated: false,
+      windowEndMs: Date.parse("2026-12-31T08:16:00Z"),
+    });
+    expect(without5xx.level).toBe("under_attack");
+    expect(without5xx.showUnderAttackButton).toBe(true);
+  });
+
+  it("fails safe to Escalate when path data is missing/sparse or attack magnitude is clearly high", () => {
+    const cfg = parseConfig(
+      makeEnv(undefined, { ZONE_REQ_THRESHOLD: "1000", ZONE_5XX_THRESHOLD: "50" }),
+    );
+    const baseMetrics = {
+      requests: 197,
+      status2xx: 0,
+      status301: 0,
+      status302: 0,
+      status3xx: 0,
+      status4xx: 134,
+      status5xx: 63,
+      wafEvents: 0,
+      topIps: [],
+    };
+
+    // 1. Missing breakdown completely -> fail-safe Escalate
+    const noBreakdown = assessZoneAnomaly({
+      metrics: baseMetrics,
+      breakdown: null,
+      accessLookup: { status: "ok", hostPatterns: new Set() },
+      config: cfg,
+      escalated: false,
+      windowEndMs: Date.parse("2026-12-31T08:16:00Z"),
+    });
+    expect(noBreakdown.level).toBe("under_attack");
+    expect(noBreakdown.showUnderAttackButton).toBe(true);
+
+    // 2. Partial breakdown (paths unavailable) -> fail-safe Escalate
+    const partialBreakdown = assessZoneAnomaly({
+      metrics: baseMetrics,
+      breakdown: {
+        topHosts: [
+          {
+            host: "example.uk",
+            requests: 197,
+            status2xx: 0,
+            status301: 0,
+            status302: 0,
+            status3xx: 0,
+            status4xx: 134,
+            status5xx: 63,
+          },
+        ],
+        topCountries: [{ country: "US", requests: 197 }],
+        topPaths: [],
+        uniquePathCount: null,
+        uniquePathsTruncated: false,
+        minuteBuckets: [{ minute: "2026-12-31T08:12:00Z", requests: 197 }],
+        partial: true,
+      },
+      accessLookup: { status: "ok", hostPatterns: new Set() },
+      config: cfg,
+      escalated: false,
+      windowEndMs: Date.parse("2026-12-31T08:16:00Z"),
+    });
+    expect(partialBreakdown.level).toBe("under_attack");
+
+    // 3. Low path coverage (<60% of requests analyzed) -> fail-safe Escalate
+    const sparsePaths = assessZoneAnomaly({
+      metrics: baseMetrics,
+      breakdown: {
+        topHosts: [
+          {
+            host: "example.uk",
+            requests: 197,
+            status2xx: 0,
+            status301: 0,
+            status302: 0,
+            status3xx: 0,
+            status4xx: 134,
+            status5xx: 63,
+          },
+        ],
+        topCountries: [{ country: "US", requests: 197 }],
+        topPaths: [{ path: "/moon.php", requests: 15 }],
+        uniquePathCount: 200,
+        uniquePathsTruncated: true,
+        pathSummary: { analyzedRequests: 50, scannerRequests: 50, normalRequests: 0 },
+        minuteBuckets: [{ minute: "2026-12-31T08:12:00Z", requests: 197 }],
+      },
+      accessLookup: { status: "ok", hostPatterns: new Set() },
+      config: cfg,
+      escalated: false,
+      windowEndMs: Date.parse("2026-12-31T08:16:00Z"),
+    });
+    expect(sparsePaths.level).toBe("under_attack");
+
+    // 4. High attack magnitude (250x 5xx >= 4x threshold) -> stays Escalate even if subsided scanner
+    const highVolume = assessZoneAnomaly({
+      metrics: {
+        ...baseMetrics,
+        requests: 400,
+        status4xx: 150,
+        status5xx: 250,
+      },
+      breakdown: {
+        topHosts: [
+          {
+            host: "example.uk",
+            requests: 400,
+            status2xx: 0,
+            status301: 0,
+            status302: 0,
+            status3xx: 0,
+            status4xx: 150,
+            status5xx: 250,
+          },
+        ],
+        topCountries: [{ country: "US", requests: 400 }],
+        topPaths: [{ path: "/moon.php", requests: 400 }],
+        uniquePathCount: 1,
+        uniquePathsTruncated: false,
+        pathSummary: { analyzedRequests: 400, scannerRequests: 400, normalRequests: 0 },
+        minuteBuckets: [{ minute: "2026-12-31T08:12:00Z", requests: 400 }],
+      },
+      accessLookup: { status: "ok", hostPatterns: new Set() },
+      config: cfg,
+      escalated: false,
+      windowEndMs: Date.parse("2026-12-31T08:16:00Z"),
+    });
+    expect(highVolume.level).toBe("under_attack");
+    expect(highVolume.showUnderAttackButton).toBe(true);
   });
 });

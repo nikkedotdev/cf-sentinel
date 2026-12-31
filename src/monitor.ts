@@ -14,6 +14,7 @@ import {
   type ZoneInfo,
   type ZoneTrafficBreakdown,
   type ZoneWindowMetrics,
+  classifyPathTraffic,
   matchesHostPattern,
   parseConfig,
 } from "./types.ts";
@@ -123,6 +124,8 @@ export interface ZoneTriageAssessment {
   headline: string;
   guidance: string;
   showUnderAttackButton: boolean;
+  showBlockIpButtons: boolean;
+  scannerProbeDominated: boolean;
   redirectRatio: number;
   nonRedirectRequests: number;
   accessProtectedRatio: number;
@@ -257,6 +260,43 @@ export function assessZoneAnomaly(input: {
   const wafSurge = metrics.wafEvents >= config.zoneWafThreshold;
   const originImpacted = origin5xxImpact || nonRedirectSurge;
 
+  // Path classification for scanner/probe triage (fail-safe when path data is missing or sparse)
+  const pathStats =
+    breakdown && !breakdown.partial && breakdown.uniquePathCount !== null
+      ? (breakdown.pathSummary ?? classifyPathTraffic(breakdown.topPaths))
+      : { analyzedRequests: 0, scannerRequests: 0, normalRequests: 0 };
+  const pathCoverage = total > 0 ? pathStats.analyzedRequests / total : 0;
+  const scannerPathRatio =
+    pathStats.analyzedRequests > 0 ? pathStats.scannerRequests / pathStats.analyzedRequests : 0;
+  const unaccountedRequests = Math.max(0, total - pathStats.analyzedRequests);
+  const nonScannerUpperBound = pathStats.normalRequests + unaccountedRequests;
+
+  const pathDataSufficient =
+    breakdown !== null &&
+    !breakdown.partial &&
+    breakdown.uniquePathCount !== null &&
+    pathStats.analyzedRequests > 0 &&
+    pathCoverage >= 0.6;
+
+  // Require both >=80% scanner share AND proof that normal + unaccounted paths cannot explain the 5xx
+  const scannerProbeDominated =
+    pathDataSufficient &&
+    scannerPathRatio >= 0.8 &&
+    (metrics.status5xx === 0 ||
+      (nonScannerUpperBound < config.zone5xxThreshold &&
+        nonScannerUpperBound < metrics.status5xx * 0.5));
+
+  const clearlyAttackMagnitude =
+    nonRedirectSurge || metrics.status5xx >= config.zone5xxThreshold * 4 || escalated;
+
+  const isSubsidedScannerNo2xx =
+    trend.ongoing === false &&
+    metrics.status2xx === 0 &&
+    scannerProbeDominated &&
+    !clearlyAttackMagnitude;
+
+  const sensitivePath2xxRisk = scannerProbeDominated && metrics.status2xx > 0;
+
   // Tier 1: Access-protected redirect scan with low/zero 5xx and no WAF -> Observe only
   if (dominantHostProtected && redirectDominated && low5xx && noWaf && !originImpacted) {
     const burstNote = trend.ongoing === false ? "burst already subsided; " : "";
@@ -265,6 +305,8 @@ export function assessZoneAnomaly(input: {
       headline: "Observe — Access-protected redirect burst",
       guidance: `Observe only — do NOT enable Under Attack Mode. Traffic is concentrated on Access-protected host(s) returning 301/302 redirects (${Math.round(redirectRatio * 100)}%) with low/zero 5xx and no WAF events (${burstNote}origin likely unaffected). Use /status if manual override is needed.`,
       showUnderAttackButton: false,
+      showBlockIpButtons: true,
+      scannerProbeDominated,
       redirectRatio,
       nonRedirectRequests,
       accessProtectedRatio,
@@ -274,9 +316,13 @@ export function assessZoneAnomaly(input: {
     };
   }
 
-  // Tier 3: Sustained burst + origin impact (5xx surge or non-redirect traffic surge) or active WAF flood -> Escalate
+  // Tier 3: Sustained burst + origin impact (5xx surge or non-redirect traffic surge),
+  // sensitive/scanner paths returning 2xx, or active WAF flood -> Escalate.
+  // Exception: a subsided, moderate-volume scanner probe with 0x 2xx downgrades to Review.
   const shouldEscalate =
+    sensitivePath2xxRisk ||
     (origin5xxImpact &&
+      !isSubsidedScannerNo2xx &&
       (trend.ongoing !== false || escalated || metrics.status5xx >= config.zone5xxThreshold)) ||
     (nonRedirectSurge && (trend.ongoing !== false || escalated)) ||
     (wafSurge && (originImpacted || trend.ongoing !== false)) ||
@@ -286,6 +332,9 @@ export function assessZoneAnomaly(input: {
     const impactParts: string[] = [];
     if (trend.ongoing === true) impactParts.push("ongoing burst");
     if (escalated) impactParts.push("2x volume escalation");
+    if (sensitivePath2xxRisk) {
+      impactParts.push(`2xx responses on scanner/sensitive paths (${metrics.status2xx})`);
+    }
     if (origin5xxImpact) impactParts.push(`5xx surge (${metrics.status5xx})`);
     if (nonRedirectSurge) {
       impactParts.push(
@@ -299,6 +348,8 @@ export function assessZoneAnomaly(input: {
       headline: "Escalate — sustained origin impact / active attack",
       guidance: `Consider enabling Under Attack Mode or blocking top attacking IPs. Active signals: ${impactParts.join("; ")}.`,
       showUnderAttackButton: true,
+      showBlockIpButtons: true,
+      scannerProbeDominated,
       redirectRatio,
       nonRedirectRequests,
       accessProtectedRatio,
@@ -308,7 +359,25 @@ export function assessZoneAnomaly(input: {
     };
   }
 
-  // Tier 2: Ambiguous / subsided / Access unverified -> Review before zone-wide mitigation
+  // Tier 2a: Subsided scanner/probe burst with 0x 2xx -> Review (observe only, no UA/IP-block push)
+  if (isSubsidedScannerNo2xx) {
+    return {
+      level: "investigate",
+      headline: "Review — subsided scanner probe (no 2xx responses)",
+      guidance: `Observe only — scanner/probe burst has already subsided with 0 successful (2xx) responses (${Math.round(scannerPathRatio * 100)}% scanner paths). No need to enable Under Attack Mode or block IPs unless probes resume. Use /status if manual override is needed.`,
+      showUnderAttackButton: false,
+      showBlockIpButtons: false,
+      scannerProbeDominated,
+      redirectRatio,
+      nonRedirectRequests,
+      accessProtectedRatio,
+      trend,
+      originImpacted,
+      hostAccessMap,
+    };
+  }
+
+  // Tier 2b: Ambiguous / subsided / Access unverified -> Review before zone-wide mitigation
   const reviewReasons: string[] = [];
   if (redirectDominated && hasUnknownAccessHost) {
     reviewReasons.push(
@@ -329,6 +398,8 @@ export function assessZoneAnomaly(input: {
     headline: "Review — verify before zone-wide Under Attack",
     guidance: `Review host and logs before enabling zone-wide Under Attack (${reviewReasons.join("; ") || "no sustained origin impact confirmed"}). Use /status if manual override is needed.`,
     showUnderAttackButton: false,
+    showBlockIpButtons: true,
+    scannerProbeDominated,
     redirectRatio,
     nonRedirectRequests,
     accessProtectedRatio,
@@ -400,9 +471,18 @@ export function formatBreakdownSections(
         : 0;
     const isDispersed =
       (breakdown.uniquePathsTruncated || breakdown.uniquePathCount >= 20) && topPathShare < 0.15;
-    const pathHeader = isDispersed
-      ? `<b>Paths (${uniqueLabel} · dispersed scan):</b>`
-      : `<b>Paths (${uniqueLabel}):</b>`;
+    const pathStats = breakdown.pathSummary ?? classifyPathTraffic(breakdown.topPaths);
+    const scannerShare =
+      pathStats.analyzedRequests > 0 ? pathStats.scannerRequests / pathStats.analyzedRequests : 0;
+    const isScannerHeavy = pathStats.analyzedRequests > 0 && scannerShare >= 0.8;
+    const pathTag = isDispersed
+      ? isScannerHeavy
+        ? " · dispersed scanner probes"
+        : " · dispersed scan"
+      : isScannerHeavy
+        ? " · scanner probes"
+        : "";
+    const pathHeader = `<b>Paths (${uniqueLabel}${pathTag}):</b>`;
 
     if (breakdown.topPaths.length > 0) {
       const topPathItems = breakdown.topPaths
@@ -451,13 +531,14 @@ export async function buildZoneActionKeyboard(
   zone: Pick<ZoneInfo, "id" | "name">,
   securityLevel: string,
   topIps: TopAttackerIp[],
-  options: { includeUnderAttackOn?: boolean } = {},
+  options: { includeUnderAttackOn?: boolean; includeBlockIps?: boolean } = {},
 ): Promise<InlineKeyboardButton[][]> {
   const rows: InlineKeyboardButton[][] = [];
   if (!kv) return rows;
 
   const isUnderAttack = securityLevel === "under_attack";
   const includeUnderAttackOn = options.includeUnderAttackOn ?? true;
+  const includeBlockIps = options.includeBlockIps ?? true;
   const showToggle = isUnderAttack || includeUnderAttackOn;
 
   const togglePromise = showToggle
@@ -486,20 +567,22 @@ export async function buildZoneActionKeyboard(
   }
   if (primaryRow.length > 0) rows.push(primaryRow);
 
-  for (const attacker of topIps.slice(0, 3)) {
-    const blockId = await storePendingAction(kv, {
-      type: "block_ip",
-      zoneId: zone.id,
-      zoneName: zone.name,
-      ip: attacker.ip,
-    });
-    if (blockId) {
-      rows.push([
-        {
-          text: `🚫 Block ${attacker.ip} (${attacker.count})`,
-          callback_data: `p:${blockId}`,
-        },
-      ]);
+  if (includeBlockIps) {
+    for (const attacker of topIps.slice(0, 3)) {
+      const blockId = await storePendingAction(kv, {
+        type: "block_ip",
+        zoneId: zone.id,
+        zoneName: zone.name,
+        ip: attacker.ip,
+      });
+      if (blockId) {
+        rows.push([
+          {
+            text: `🚫 Block ${attacker.ip} (${attacker.count})`,
+            callback_data: `p:${blockId}`,
+          },
+        ]);
+      }
     }
   }
 
@@ -603,7 +686,10 @@ export async function runPatrol(
         zone,
         secLevel,
         metrics.topIps,
-        { includeUnderAttackOn: assessment.showUnderAttackButton },
+        {
+          includeUnderAttackOn: assessment.showUnderAttackButton,
+          includeBlockIps: assessment.showBlockIpButtons,
+        },
       );
 
       const levelTag =
