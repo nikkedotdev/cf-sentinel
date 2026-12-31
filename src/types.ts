@@ -78,6 +78,12 @@ export interface PathBreakdown {
   requests: number;
 }
 
+export interface PathTrafficSummary {
+  analyzedRequests: number;
+  scannerRequests: number;
+  normalRequests: number;
+}
+
 export interface MinuteBucket {
   minute: string;
   requests: number;
@@ -90,6 +96,7 @@ export interface ZoneTrafficBreakdown {
   uniquePathCount: number | null;
   uniquePathsTruncated: boolean;
   minuteBuckets: MinuteBucket[];
+  pathSummary?: PathTrafficSummary;
   partial?: boolean;
 }
 
@@ -170,6 +177,49 @@ export function matchesHostPattern(host: string, pattern: string): boolean {
     return normalizedHost.endsWith(suffix) && normalizedHost.length > suffix.length;
   }
   return false;
+}
+
+const SCANNER_PROBE_PATTERNS: readonly RegExp[] = [
+  // PHP / legacy webshell, dynamic script, backup, and DB dump probes
+  /\.(?:php[0-9]?|phtml|phar|asp|aspx|jsp|jspx|cgi|sql|bak|swp)(?:\/|$)/i,
+  // WordPress / CMS probes (including directory probes without .php like /wp-includes/js/)
+  /(?:^|\/)(?:wp-(?:admin|content|includes|login|config|cron|signup|trackback|comments|json)|xmlrpc\.php|wlwmanifest\.xml)(?:\/|$|\.)/i,
+  /^\/(?:wordpress|blog\/wordpress|site\/wordpress)(?:\/|$)/i,
+  // Sensitive dotfile / VCS / credential probes
+  /(?:^|\/)\.(?:env(?:\.[a-z0-9_-]+)?|git(?:\/|$)|svn(?:\/|$)|hg(?:\/|$)|htaccess|htpasswd|aws(?:\/|$)|ssh(?:\/|$)|ds_store|dockerenv)/i,
+  // Well-known automated scanner / exploit endpoints
+  /(?:^|\/)(?:phpmyadmin|pma|myadmin|adminer|cgi-bin|boaform|hnap1|vendor\/phpunit|actuator\/(?:env|heapdump|gateway)|solr\/admin)(?:\/|$)/i,
+];
+
+/**
+ * Conservative, high-precision detector for automated scanner / CMS / webshell / secret-file
+ * probe paths. Normal application routes (/, /api/*, /assets/*, /blog/*) return false.
+ */
+export function isScannerProbePath(rawPath: string): boolean {
+  const cleaned = rawPath.trim().split(/[?#]/, 1)[0]?.toLowerCase() ?? "";
+  if (!cleaned) return false;
+  return SCANNER_PROBE_PATTERNS.some((re) => re.test(cleaned));
+}
+
+export function classifyPathTraffic(
+  entries: Iterable<{ path: string; requests: number }>,
+): PathTrafficSummary {
+  let analyzedRequests = 0;
+  let scannerRequests = 0;
+  let normalRequests = 0;
+
+  for (const entry of entries) {
+    const reqs = entry.requests > 0 ? entry.requests : 0;
+    if (reqs === 0) continue;
+    analyzedRequests += reqs;
+    if (isScannerProbePath(entry.path)) {
+      scannerRequests += reqs;
+    } else {
+      normalRequests += reqs;
+    }
+  }
+
+  return { analyzedRequests, scannerRequests, normalRequests };
 }
 
 export function parseConfig(env: Env): SentinelConfig {
